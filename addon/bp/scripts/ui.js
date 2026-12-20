@@ -1,6 +1,6 @@
 import { ActionFormData, ModalFormData } from "@minecraft/server-ui";
 import { world, system } from "@minecraft/server";
-import { dimensions } from "./index";
+import { dimensions, rememberSavedText } from "./index";
 
 const colorNames = [
     "§4Dark Red§r",
@@ -311,6 +311,7 @@ function saveFloatingTextBackup(entity, typeOverride = null) {
         uiDeleted: false,
     };
 
+    rememberSavedText(entity, backup);
     world.setDynamicProperty(getFloatingTextBackupKey(backupId), JSON.stringify(backup));
 
     // If this backup still exists in the old giant v4.1.0 property, remove it from there.

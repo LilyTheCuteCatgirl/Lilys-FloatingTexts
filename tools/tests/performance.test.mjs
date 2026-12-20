@@ -13,6 +13,8 @@ test("Boards share work within a tick and see live edits on their next refresh",
         },
     });
     let tick;
+    let queries = 0;
+    let backupReads = 0;
     const delayed = [];
     const system = {
         runTimeout(fn, delay) {
@@ -68,13 +70,24 @@ test("Boards share work within a tick and see live edits on their next refresh",
 
             return dimensions.get(name);
         },
-        getDynamicProperty: (key) => properties.get(key),
+        getDynamicProperty(key) {
+            if (key.startsWith("lilytext:floatingTextBackup:")) backupReads++;
+
+            return properties.get(key);
+        },
         setDynamicProperty(key, value) {
             if (key.startsWith("lilytext:floatingTextBackup:")) backupWrites.push(key);
             properties.set(key, value);
         },
         beforeEvents: { entityRemove: event("entityRemove"), playerLeave: event("playerLeave") },
-        afterEvents: { entityDie: event("entityDie"), itemUse: event("itemUse"), playerSpawn: event("playerSpawn") },
+        afterEvents: {
+            entitySpawn: event("entitySpawn"),
+            entityLoad: event("entityLoad"),
+            dataDrivenEntityTrigger: event("trigger"),
+            entityDie: event("entityDie"),
+            itemUse: event("itemUse"),
+            playerSpawn: event("playerSpawn"),
+        },
     };
     globalThis.bedrockFixture = { system, world };
     const hooks = registerHooks({
@@ -126,7 +139,11 @@ test("Boards share work within a tick and see live edits on their next refresh",
     const boards = Array.from({ length: 8 }, (_, i) =>
         makeText("board" + i, i < 4 ? overworld : nether, 1, "lilytext:scoreboardData", ["coins", i % 2 === 0, true, "", "", "", 2]),
     );
-    overworld.getEntities = () => boards.slice(0, 4);
+    overworld.getEntities = () => {
+        queries++;
+
+        return boards.slice(0, 4);
+    };
     nether.getEntities = () => boards.slice(4);
     const advance = (ticks) => {
         for (let i = 0; i < ticks; i++) tick();
@@ -153,19 +170,25 @@ test("Boards share work within a tick and see live edits on their next refresh",
         1,
     ]);
     nether.getEntities = () => [...boards.slice(4), blink];
+    callbacks.entitySpawn({ entity: blink });
     advance(1);
     assert.equal(blink.nameTag, "B 39 39");
     assert.equal(direct, 1);
     leadingScore = 91;
+    callbacks.entitySpawn({ entity: blink });
     advance(1);
     assert.equal(blink.nameTag, "A 91");
     assert.equal(direct, 2);
     assert.equal(lists, 3);
-    assert.equal(properties.has("lilytext:floatingTextBackup:board4"), false);
+    assert.equal(properties.has("lilytext:floatingTextBackup:board4"), true);
     advance(138);
     const backup = JSON.parse(properties.get("lilytext:floatingTextBackup:board4"));
     assert.equal(backup.dimensionId, "nether");
-    assert.equal(backup.nameTag, boards[4].nameTag);
+    // What is saved is the original display configuration. Live scores
+    // and blinking must not dirty storage every time they change.
+    assert.equal(backup.nameTag, "Loading");
+    assert.equal(backup.scoreboardData, boards[4].getDynamicProperty("lilytext:scoreboardData"));
+    assert.equal("configCache" in backup, false);
     assert.equal("backupCache" in backup, false);
     assert.equal("storedData" in backup, false);
     boards[4].setDynamicProperty("lilytext:scoreboardData", undefined);
@@ -173,7 +196,7 @@ test("Boards share work within a tick and see live edits on their next refresh",
     assert.equal(boards[4].getDynamicProperty("lilytext:scoreboardData"), backup.scoreboardData);
 
     // Unchanged storage needs no writes. Missing, damaged and moved records
-    // are still saved exactly on their scheduled tick.
+    // are checked in separate slots within a single rotation.
     assert.equal(backupWrites.length, 9);
     backupWrites.length = 0;
     advance(180);
@@ -182,10 +205,16 @@ test("Boards share work within a tick and see live edits on their next refresh",
     properties.delete(prefix + "board0");
     properties.set(prefix + "board1", "{broken");
     boards[2].location.y = 25;
-    advance(199);
-    assert.deepEqual(backupWrites, []);
-    advance(1);
-    assert.deepEqual(backupWrites, [prefix + "board0", prefix + "board1", prefix + "board2"]);
+    backupReads = 0;
+    queries = 0;
+    for (let i = 0; i < 200; i++) {
+        const count = backupWrites.length;
+        advance(1);
+        assert.ok(backupWrites.length - count <= 1);
+    }
+    assert.equal(queries, 10);
+    assert.equal(backupReads, 9);
+    assert.deepEqual(backupWrites.sort(), [prefix + "board0", prefix + "board1", prefix + "board2"]);
     assert.equal(JSON.parse(properties.get(prefix + "board2")).location.y, 25);
     for (const i of [0, 1]) assert.equal(JSON.parse(properties.get(prefix + "board" + i)).nameTag, boards[i].nameTag);
 
@@ -198,6 +227,7 @@ test("Boards share work within a tick and see live edits on their next refresh",
 
     // A pending unload timeout must leave a reloaded entity's death recovery intact.
     callbacks.entityRemove({ removedEntity: boards[0] });
+    callbacks.entityLoad({ entity: boards[0] });
     advance(200);
     delayed.shift()();
     let recoveries = 0;

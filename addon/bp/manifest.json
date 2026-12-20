@@ -1,21 +1,21 @@
 {
     "format_version": 2,
     "header": {
-        "name": "Lily's Floating Texts v4.2.0",
+        "name": "Lily's Floating Texts v4.2.1",
         "description": "Made by LilyTheCatgirl (LilyTheCat9862 in mc) \n \n discord: https://discord.gg/mVJmmAuQeX",
-        "version": [ 4, 2, 0 ],
+        "version": [ 4, 2, 1 ],
         "min_engine_version": [ 1, 20, 80 ],
         "uuid": "452752ee-38fa-41ec-a0f9-967ec21458de"
     },
     "modules": [
         {
             "type": "data",
-            "version": [ 4, 2, 0 ],
+            "version": [ 4, 2, 1 ],
             "uuid": "f810a80a-cd7b-438b-9200-c1889906fd4a"
         },
         {
             "type": "script",
-            "version": [ 4, 2, 0 ],
+            "version": [ 4, 2, 1 ],
             "language": "javascript",
             "entry": "scripts/index.js",
             "uuid": "32185f19-a292-4487-b7db-a4d1980b4362"

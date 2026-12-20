@@ -60,10 +60,11 @@ function findLookedAtFloatingText(player) {
         location: headLocation,
         maxDistance: FLOATING_TEXT_EDIT_RAY_DISTANCE + FLOATING_TEXT_EDIT_RADIUS,
     })) {
+        const location = entity.location;
         const toEntity = {
-            x: entity.location.x - headLocation.x,
-            y: entity.location.y - headLocation.y,
-            z: entity.location.z - headLocation.z,
+            x: location.x - headLocation.x,
+            y: location.y - headLocation.y,
+            z: location.z - headLocation.z,
         };
 
         const distanceOnRay = dotProduct(toEntity, viewDirection);
@@ -76,7 +77,7 @@ function findLookedAtFloatingText(player) {
             z: headLocation.z + viewDirection.z * distanceOnRay,
         };
 
-        const distanceFromRaySquared = getDistanceSquared(entity.location, closestPointOnRay);
+        const distanceFromRaySquared = getDistanceSquared(location, closestPointOnRay);
 
         if (distanceFromRaySquared > FLOATING_TEXT_EDIT_RADIUS * FLOATING_TEXT_EDIT_RADIUS) continue;
         if (distanceOnRay >= bestDistanceOnRay) continue;
@@ -159,13 +160,17 @@ function saveNameDatabase(nameDataBase) {
 }
 
 function displayText(entity, snapshot, text) {
-    if (snapshot?.nameTag !== text) entity.nameTag = text;
+    if (snapshot.nameTag === text) return;
+    entity.nameTag = text;
+    snapshot.nameTag = text;
 }
 
 // Retain at most one valid parsed configuration per snapshot. Only exact
 // string matches are reusable. Invalid data keeps its existing error path.
 function parseDisplayConfig(snapshot, raw) {
-    const cache = snapshot.backupCache;
+    if (!snapshot.configCache) snapshot.configCache = {};
+
+    const cache = snapshot.configCache;
     if (typeof raw === "string" && cache.configRaw === raw) return cache.config;
 
     const data = safeJsonParse(raw, null);
@@ -218,37 +223,22 @@ function createFloatingTextBackupId() {
     return `${Date.now().toString(36)}_${Math.floor(Math.random() * 999999999).toString(36)}`;
 }
 
-function getFloatingTextBackup(backupId, cache, frame) {
+function getFloatingTextBackup(backupId, frame) {
     if (typeof backupId !== "string" || backupId.length === 0) return null;
 
     const backupKey = getFloatingTextBackupKey(backupId);
-    // Always check storage. Reuse parsing only for a byte-for-byte identical,
-    // valid per-text record. Missing or corrupt data still tries the legacy path.
-    const raw = world.getDynamicProperty(backupKey);
-    if (cache.backup && cache.raw === raw) return cache.backup;
-
-    const backup = safeJsonParse(raw, null);
-
-    if (backup && typeof backup === "object" && !Array.isArray(backup)) {
-        cache.raw = raw;
-        cache.backup = {
-            scoreboardData: backup.scoreboardData,
-            scoreTextData: backup.scoreTextData,
-            blinkingScoreTextData: backup.blinkingScoreTextData,
-        };
-
-        return cache.backup;
-    }
+    const backup = safeJsonParse(world.getDynamicProperty(backupKey), null);
+    if (backup && typeof backup === "object" && !Array.isArray(backup)) return backup;
 
     // Legacy fallback for worlds that have not migrated yet.
-    cache.raw = undefined;
-    cache.backup = undefined;
     if (frame && !frame.legacyBackups) frame.legacyBackups = loadLegacyFloatingTextBackups();
 
     const legacyBackups = frame?.legacyBackups ?? loadLegacyFloatingTextBackups();
     const legacyBackup = legacyBackups[backupId];
 
     if (legacyBackup && typeof legacyBackup === "object" && !Array.isArray(legacyBackup)) {
+        if (!frame) return legacyBackup;
+
         try {
             world.setDynamicProperty(backupKey, JSON.stringify(legacyBackup));
         } catch (error) {
@@ -309,7 +299,7 @@ function getOrCreateFloatingTextBackupId(entity) {
     return backupId;
 }
 
-function saveFloatingTextSnapshotToWorld(snapshot, currentRaw) {
+function saveFloatingTextSnapshotToWorld(snapshot) {
     if (!snapshot?.backupId) return;
     if (snapshot.uiDeleted) return;
 
@@ -325,12 +315,7 @@ function saveFloatingTextSnapshotToWorld(snapshot, currentRaw) {
         uiDeleted: false,
     };
 
-    const encoded = JSON.stringify(backup);
-    // Only the periodic path supplies a verified value from this tick.
-    // Event-driven saves always write, including recovery after a death.
-    if (encoded !== currentRaw) world.setDynamicProperty(getFloatingTextBackupKey(snapshot.backupId), encoded);
-
-    return encoded;
+    world.setDynamicProperty(getFloatingTextBackupKey(snapshot.backupId), JSON.stringify(backup));
 }
 
 function getShortDimensionId(dimension) {
@@ -381,91 +366,213 @@ function getFloatingTextSpawnEvent(type) {
     }
 }
 
-function takeFloatingTextSnapshot(entity, createBackupId, frame, dimensionId) {
-    // The tick query already filters on type and family. Removal events do not.
-    if (!frame && !isFloatingTextEntity(entity)) return null;
+// Memory snapshots protect against /kill. Persistent records are written on
+// create, edit, move and recovery. A rotating check also catches missing
+// storage and changes made outside our UI. No global backup sweep.
+const BACKUP_CHECK_TICKS = 200;
+const loadedTexts = new Map();
+const pendingEggs = new Map();
+let nextCheckSlot = 0;
 
-    let backupId = entity.getDynamicProperty(FLOATING_TEXT_BACKUP_ID_PROPERTY);
+function trackText(entity, refresh = false) {
+    const id = entity.id;
+    let entry = loadedTexts.get(id);
+    if (!entry) {
+        entry = { id, entity, dirty: true, slot: nextCheckSlot };
+        // Relatively prime to 200 so even a small batch spreads over the cycle.
+        nextCheckSlot = (nextCheckSlot + 37) % BACKUP_CHECK_TICKS;
+        loadedTexts.set(id, entry);
+    } else {
+        entry.entity = entity;
+        if (refresh) entry.dirty = true;
+    }
+}
 
-    if ((typeof backupId !== "string" || backupId.length === 0) && createBackupId) {
-        backupId = getOrCreateFloatingTextBackupId(entity);
+// UI and script-event edits can happen between two renders. Keep the death
+// snapshot current immediately, including when a text was just teleported.
+export function rememberSavedText(entity, backup) {
+    trackText(entity, true);
+    floatingTextSnapshots.set(entity.id, { ...backup });
+}
+
+function queueEgg({ entity }) {
+    try {
+        if (entity.typeId === "minecraft:egg") pendingEggs.set(entity.id, entity);
+    } catch {
+        // A projectile can disappear before its spawn event is delivered.
+    }
+}
+
+function subscribeToTextEvents() {
+    const { entityLoad, entitySpawn, dataDrivenEntityTrigger } = world.afterEvents;
+    if (!entityLoad || !entitySpawn || !dataDrivenEntityTrigger) return false;
+
+    try {
+        entityLoad.subscribe(queueEgg);
+        entitySpawn.subscribe(queueEgg);
+        dataDrivenEntityTrigger.subscribe(queueEgg, { entityTypes: ["minecraft:egg"] });
+
+        return true;
+    } catch (error) {
+        console.warn(`[LilyText] Using dimension queries for discovery: ${error}`);
+
+        return false;
+    }
+}
+
+const eventDiscovery = subscribeToTextEvents();
+
+function releaseText(id, snapshot) {
+    pendingEggs.delete(id);
+    loadedTexts.delete(id);
+    if (!snapshot) return;
+
+    // Retain only plain data during the original death-event grace period.
+    floatingTextSnapshots.set(id, snapshot);
+    system.runTimeout(() => {
+        if (floatingTextSnapshots.get(id) === snapshot) floatingTextSnapshots.delete(id);
+    }, 200);
+}
+
+function scanDimension(dimension) {
+    const dimensionId = getShortDimensionId(dimension);
+    const entities = dimension.getEntities({ type: "minecraft:egg", families: ["floating_text"] });
+    const seen = new Set();
+
+    for (const entity of entities) {
+        seen.add(entity.id);
+        trackText(entity);
     }
 
-    // This cache lives only as long as the in-memory snapshot, never in the save.
-    const previous = floatingTextSnapshots.get(entity.id);
-    const backupCache = previous?.backupCache ?? {};
-    const oldBackup = getFloatingTextBackup(backupId, backupCache, frame);
-    const location = entity.location;
+    // Drop stale references even if the engine missed an unload notification.
+    for (const [id, entry] of loadedTexts) {
+        const snapshot = floatingTextSnapshots.get(id);
+        if (seen.has(id) || (snapshot && snapshot.dimensionId !== dimensionId)) continue;
 
+        if (!isFloatingTextEntity(entry.entity)) releaseText(id, snapshot);
+        else entry.dirty = true;
+    }
+}
+
+function discoverTexts() {
+    // Defer family checks until the spawn event has applied component groups.
+    for (const [id, entity] of pendingEggs) {
+        if (isFloatingTextEntity(entity)) trackText(entity, true);
+        else if (loadedTexts.has(id)) releaseText(id, floatingTextSnapshots.get(id));
+    }
+    pendingEggs.clear();
+
+    if (floatingTextTick === 1 || !eventDiscovery) {
+        for (const dimension of dimensions) scanDimension(dimension);
+
+        return;
+    }
+
+    // Reconcile one dimension at a time away from leaderboard refreshes.
+    const phase = floatingTextTick % 20;
+    if (phase === 3) scanDimension(dimensions[0]);
+    if (phase === 9) scanDimension(dimensions[1]);
+    if (phase === 15) scanDimension(dimensions[2]);
+}
+
+function backupMatches(record, snapshot) {
+    // Dynamic name tags are output. Score changes and blinking do not edit
+    // the template, so they never need to trigger a persistent write.
+    return (
+        record &&
+        record.backupId === snapshot.backupId &&
+        record.type === snapshot.type &&
+        record.dimensionId === snapshot.dimensionId &&
+        record.location?.x === snapshot.location.x &&
+        record.location.y === snapshot.location.y &&
+        record.location.z === snapshot.location.z &&
+        typeof record.nameTag === "string" &&
+        (snapshot.type !== FLOATING_TEXT_TYPE_TEXT || record.nameTag === snapshot.nameTag) &&
+        record.scoreboardData === snapshot.scoreboardData &&
+        record.scoreTextData === snapshot.scoreTextData &&
+        record.blinkingScoreTextData === snapshot.blinkingScoreTextData &&
+        record.uiDeleted === false
+    );
+}
+
+function readSnapshot(entity, previous, frame, verify) {
+    // Removal handlers are read-only and never create IDs or write to storage.
+    const uiDeleted = entity.hasTag(FLOATING_TEXT_UI_DELETE_TAG) || entity.getDynamicProperty("lilytext:uiDelete") === true;
+    const backupId =
+        frame && !uiDeleted ? getOrCreateFloatingTextBackupId(entity) : entity.getDynamicProperty(FLOATING_TEXT_BACKUP_ID_PROPERTY);
+    const location = entity.location;
+    const type = getFloatingTextType(entity);
     const board = entity.getDynamicProperty("lilytext:scoreboardData");
     const text = entity.getDynamicProperty("lilytext:scoreTextData");
     const blinking = entity.getDynamicProperty("lilytext:blinkingScoreTextData");
-
-    const type = getFloatingTextType(entity);
-    // Keep the live value separate from fallback data to repair missing properties.
     const storedData = type === FLOATING_TEXT_TYPE_SCOREBOARD ? board : type === FLOATING_TEXT_TYPE_SCORE_TEXT ? text : blinking;
-    const scoreboardData = typeof board === "string" ? board : oldBackup?.scoreboardData;
-    const scoreTextData = typeof text === "string" ? text : oldBackup?.scoreTextData;
-    const blinkingScoreTextData = typeof blinking === "string" ? blinking : oldBackup?.blinkingScoreTextData;
-    const nameTag = entity.nameTag;
-    const uiDeleted = entity.hasTag(FLOATING_TEXT_UI_DELETE_TAG) || entity.getDynamicProperty("lilytext:uiDelete") === true;
-    const dimension = dimensionId ?? getShortDimensionId(entity.dimension);
-
-    // Reuse an unchanged snapshot without mutating objects queued for death recovery.
-    if (
-        frame &&
-        previous &&
-        !previous.removed &&
-        previous.backupId === backupId &&
-        previous.type === type &&
-        previous.dimensionId === dimension &&
-        previous.location.x === location.x &&
-        previous.location.y === location.y &&
-        previous.location.z === location.z &&
-        previous.nameTag === nameTag &&
-        previous.storedData === storedData &&
-        previous.scoreboardData === scoreboardData &&
-        previous.scoreTextData === scoreTextData &&
-        previous.blinkingScoreTextData === blinkingScoreTextData &&
-        previous.uiDeleted === uiDeleted
-    )
-        return previous;
-
-    return {
-        backupCache,
+    const missing = type !== FLOATING_TEXT_TYPE_TEXT && typeof storedData !== "string";
+    const check = verify || !previous || previous.backupId !== backupId || previous.type !== type;
+    const record = check || missing ? getFloatingTextBackup(backupId, frame) : previous;
+    const snapshot = {
+        configCache: previous?.storedData === storedData ? previous?.configCache : undefined,
         storedData,
         backupId,
         type,
-        dimensionId: dimension,
+        dimensionId: getShortDimensionId(entity.dimension),
         location: { x: location.x, y: location.y, z: location.z },
-        nameTag,
-        scoreboardData,
-        scoreTextData,
-        blinkingScoreTextData,
+        nameTag: entity.nameTag,
+        scoreboardData: typeof board === "string" ? board : record?.scoreboardData,
+        scoreTextData: typeof text === "string" ? text : record?.scoreTextData,
+        blinkingScoreTextData: typeof blinking === "string" ? blinking : record?.blinkingScoreTextData,
         uiDeleted,
     };
-}
 
-function cacheFloatingTextSnapshot(entity, frame, dimensionId) {
-    const snapshot = takeFloatingTextSnapshot(entity, true, frame, dimensionId);
-
-    // Memory cache updates every tick so /kill protection still works instantly.
-    floatingTextSnapshots.set(entity.id, snapshot);
-
-    // Keep the existing 200-tick persistent backup schedule.
-    if (floatingTextTick % 200 === 0) {
+    if (frame && check && !uiDeleted && !backupMatches(record, snapshot)) {
         try {
-            // Snapshot fields are immutable between ticks. Any changed field
-            // creates a new snapshot without this marker. Storage was read
-            // above, so deletion or corruption always forces another save.
-            const raw = snapshot.backupCache.raw;
-            if (raw === undefined || raw !== snapshot.persistedRaw) {
-                snapshot.persistedRaw = saveFloatingTextSnapshotToWorld(snapshot, raw);
-            }
+            saveFloatingTextSnapshotToWorld(snapshot);
         } catch (error) {
             console.warn(`[LilyText] Failed to save floating text backup: ${error}`);
         }
     }
+
+    return snapshot;
+}
+
+function snapshotForTick(entry, frame) {
+    const { entity, id } = entry;
+    const previous = floatingTextSnapshots.get(id);
+    const verify = entry.dirty || !previous || floatingTextTick % BACKUP_CHECK_TICKS === entry.slot;
+
+    if (!verify) {
+        // Commands may teleport an egg without going through our editor. Keep
+        // the cheap live death snapshot current even if entityDie supplies
+        // only an ID. These reads do not touch the persistent backup.
+        const position = entity.location;
+        const last = previous.location;
+        if (position.x !== last.x || position.y !== last.y || position.z !== last.z) {
+            previous.location = { x: position.x, y: position.y, z: position.z };
+            previous.dimensionId = getShortDimensionId(entity.dimension);
+        }
+        if (previous.type === FLOATING_TEXT_TYPE_TEXT) {
+            previous.nameTag = entity.nameTag;
+
+            return null;
+        }
+        if (previous.type !== FLOATING_TEXT_TYPE_BLINKING_SCORE_TEXT && floatingTextTick % 20 !== 0) return null;
+
+        const key =
+            previous.type === FLOATING_TEXT_TYPE_SCOREBOARD
+                ? "lilytext:scoreboardData"
+                : previous.type === FLOATING_TEXT_TYPE_SCORE_TEXT
+                  ? "lilytext:scoreTextData"
+                  : "lilytext:blinkingScoreTextData";
+        const raw = entity.getDynamicProperty(key);
+        if (typeof raw === "string" && raw === previous.storedData) {
+            previous.nameTag = entity.nameTag;
+
+            return previous;
+        }
+    }
+
+    const snapshot = readSnapshot(entity, previous, frame, verify);
+    floatingTextSnapshots.set(id, snapshot);
+    entry.dirty = false;
 
     return snapshot;
 }
@@ -487,10 +594,15 @@ function respawnFloatingText(snapshot) {
             entity.setDynamicProperty("lilytext:scoreboardData", snapshot.scoreboardData);
         }
 
+        if (snapshot.scoreTextData !== undefined) {
+            entity.setDynamicProperty("lilytext:scoreTextData", snapshot.scoreTextData);
+        }
+
         if (snapshot.blinkingScoreTextData !== undefined) {
             entity.setDynamicProperty("lilytext:blinkingScoreTextData", snapshot.blinkingScoreTextData);
         }
 
+        rememberSavedText(entity, snapshot);
         saveFloatingTextSnapshotToWorld(snapshot);
     } catch (error) {
         console.warn(`[LilyText] Failed to respawn floating text: ${error}`);
@@ -500,43 +612,45 @@ function respawnFloatingText(snapshot) {
 // Keep a last-second memory snapshot.
 // Important: do not create new dynamic properties here because this is a before event.
 world.beforeEvents.entityRemove.subscribe(({ removedEntity }) => {
-    const snapshot = takeFloatingTextSnapshot(removedEntity, false);
-    if (!snapshot) return;
+    if (!isFloatingTextEntity(removedEntity)) return;
 
-    const removedEntityId = removedEntity.id;
-    snapshot.removed = true;
-    floatingTextSnapshots.set(removedEntityId, snapshot);
-
-    system.runTimeout(() => {
-        // Unloading and reloading the same entity must not erase a fresh snapshot.
-        if (floatingTextSnapshots.get(removedEntityId) === snapshot) floatingTextSnapshots.delete(removedEntityId);
-    }, 200);
+    const id = removedEntity.id;
+    let snapshot = floatingTextSnapshots.get(id);
+    try {
+        snapshot = readSnapshot(removedEntity, snapshot, undefined, true);
+    } catch {
+        // Already invalid during unload. The last live snapshot is still safe.
+    } finally {
+        releaseText(id, snapshot);
+    }
 });
 
-// Only actual deaths respawn.
-// UI deletion uses entity.remove(), so it should not respawn.
+// Unloading alone never respawns a text. Some hosts deliver death before
+// removal, and the entity may already be invalid when the callback runs.
 world.afterEvents.entityDie.subscribe(({ deadEntity }) => {
-    let deadEntityId;
-
+    let id;
     try {
-        deadEntityId = deadEntity.id;
+        id = deadEntity.id;
     } catch {
         return;
     }
 
-    const snapshot = floatingTextSnapshots.get(deadEntityId);
+    let snapshot = floatingTextSnapshots.get(id);
+    if (!snapshot && !pendingEggs.has(id) && !loadedTexts.has(id)) return;
+    if (!snapshot?.uiDeleted && isFloatingTextEntity(deadEntity)) {
+        try {
+            snapshot = readSnapshot(deadEntity, snapshot, undefined, true);
+        } catch {
+            // Use the last safe snapshot if the dying entity became invalid.
+        }
+    }
 
-    // If there is no snapshot, this was not one of our floating texts.
-    // Do not touch deadEntity here because it may already be invalid.
-    if (!snapshot) return;
+    pendingEggs.delete(id);
+    loadedTexts.delete(id);
+    floatingTextSnapshots.delete(id);
+    if (!snapshot || snapshot.uiDeleted) return;
 
-    floatingTextSnapshots.delete(deadEntityId);
-
-    if (snapshot.uiDeleted) return;
-
-    system.run(() => {
-        respawnFloatingText(snapshot);
-    });
+    system.run(() => respawnFloatingText(snapshot));
 });
 
 world.afterEvents.itemUse.subscribe(({ itemStack, source }) => {
@@ -1055,116 +1169,129 @@ function renderScoreTextTemplate(template, frame) {
     });
 }
 
+function renderFloatingText(entity, snapshot, frame) {
+    const floatingTextType = snapshot.type;
+
+    if (floatingTextType === FLOATING_TEXT_TYPE_SCORE_TEXT) {
+        if (floatingTextTick % 20 !== 0) return;
+
+        const stored = snapshot.storedData;
+        const template = stored ?? snapshot.scoreTextData;
+
+        if (typeof template !== "string") {
+            displayText(entity, snapshot, "§cBroken Score Text§r\n§7Missing template data");
+
+            return;
+        }
+
+        if (stored !== template) {
+            entity.setDynamicProperty("lilytext:scoreTextData", template);
+        }
+
+        displayText(entity, snapshot, renderScoreTextTemplate(template, frame));
+
+        return;
+    }
+
+    if (floatingTextType === FLOATING_TEXT_TYPE_BLINKING_SCORE_TEXT) {
+        renderBlinkingScoreText(entity, snapshot, frame);
+
+        return;
+    }
+
+    if (floatingTextType !== FLOATING_TEXT_TYPE_SCOREBOARD) return;
+
+    if (floatingTextTick % 20 !== 0) return;
+
+    const stored = snapshot.storedData;
+    const savedScoreboardData = stored ?? snapshot.scoreboardData;
+
+    const data = parseDisplayConfig(snapshot, savedScoreboardData);
+
+    if (!Array.isArray(data)) {
+        displayText(entity, snapshot, "§cBroken Floating Scoreboard§r\n§7Missing scoreboard data");
+
+        return;
+    }
+
+    if (stored !== savedScoreboardData) {
+        entity.setDynamicProperty("lilytext:scoreboardData", savedScoreboardData);
+    }
+
+    if (!frame.boards) frame.boards = new Map();
+    if (frame.boards.has(savedScoreboardData)) {
+        displayText(entity, snapshot, frame.boards.get(savedScoreboardData));
+
+        return;
+    }
+
+    const scoreboardObjective = getFrameObjective(data[0], frame);
+
+    if (!scoreboardObjective) {
+        displayText(entity, snapshot, `§cMissing Objective§r\n§7${data[0] ?? "Unknown Objective"}`);
+
+        return;
+    }
+
+    const maxPlayers = Number(data[6]) || 8;
+    const scoreboardScores = rankedRows(getScoreRows(scoreboardObjective, frame, Boolean(data[7])), frame, Boolean(data[1]), maxPlayers);
+    const objectiveId = scoreboardObjective.id;
+    const enumeratePlayers = data[2];
+    const enumerationColor = data[3] ?? "";
+    const playerNameColor = data[4] ?? "";
+    const scoreColor = data[5] ?? "";
+    const showPlayerScore = data[9] !== false;
+
+    const enumerationBold = data[10] === true;
+    const playerNameBold = data[11] === true;
+    const scoreBold = data[12] === true;
+
+    const customTitle = typeof data[8] === "string" && data[8].trim() !== "" ? data[8] : scoreboardObjective.displayName;
+
+    const text =
+        customTitle +
+        "§r\n" +
+        scoreboardScores
+            .slice(0, maxPlayers)
+            .map(({ participant, score, displayName }, i) => {
+                const numberStyle = enumerationColor + (enumerationBold ? "§l" : "");
+                const playerStyle = playerNameColor + (playerNameBold ? "§l" : "");
+                const scoreStyle = scoreColor + (scoreBold ? "§l" : "");
+
+                const numberText = enumeratePlayers ? `${numberStyle}${i + 1}. §r` : "";
+                const playerText = `${playerStyle}${formatParticipantName(participant, displayName)}§r`;
+                const scoreText = showPlayerScore ? ` ${scoreStyle}${formatScoreForObjective(score, objectiveId)}§r` : "";
+
+                return `${numberText}${playerText}${scoreText}`;
+            })
+            .join("\n");
+    frame.boards.set(savedScoreboardData, text);
+    displayText(entity, snapshot, text);
+}
+
 system.runInterval(() => {
     floatingTextTick++;
-    // Shared only during this synchronous render. The next tick sees all edits,
-    // joins, renames and score changes, including changes by other packs.
+    discoverTexts();
+    if (!loadedTexts.size) return;
+
+    // Score data is scoped to one synchronous render across dimensions.
     const frame = {};
 
-    for (const dimension of dimensions) {
-        const entities = dimension.getEntities({ type: "minecraft:egg", families: ["floating_text"] });
-        if (!entities.length) continue;
-
-        const dimensionId = getShortDimensionId(dimension);
-
-        for (const entity of entities) {
-            const snapshot = cacheFloatingTextSnapshot(entity, frame, dimensionId);
-            const floatingTextType = snapshot.type;
-
-            if (floatingTextType === FLOATING_TEXT_TYPE_SCORE_TEXT) {
-                if (floatingTextTick % 20 !== 0) continue;
-
-                const stored = snapshot.storedData;
-                const template = stored ?? snapshot?.scoreTextData;
-
-                if (typeof template !== "string") {
-                    displayText(entity, snapshot, "§cBroken Score Text§r\n§7Missing template data");
-                    continue;
-                }
-
-                if (stored !== template) {
-                    entity.setDynamicProperty("lilytext:scoreTextData", template);
-                }
-
-                displayText(entity, snapshot, renderScoreTextTemplate(template, frame));
+    for (const entry of loadedTexts.values()) {
+        try {
+            const snapshot = snapshotForTick(entry, frame);
+            if (!snapshot || snapshot.uiDeleted) continue;
+            renderFloatingText(entry.entity, snapshot, frame);
+            entry.failed = false;
+        } catch (error) {
+            if (!isFloatingTextEntity(entry.entity)) {
+                releaseText(entry.id, floatingTextSnapshots.get(entry.id));
                 continue;
             }
 
-            if (floatingTextType === FLOATING_TEXT_TYPE_BLINKING_SCORE_TEXT) {
-                renderBlinkingScoreText(entity, snapshot, frame);
-                continue;
-            }
-
-            if (floatingTextType !== FLOATING_TEXT_TYPE_SCOREBOARD) continue;
-
-            if (floatingTextTick % 20 !== 0) continue;
-
-            const stored = snapshot.storedData;
-            const savedScoreboardData = stored ?? snapshot?.scoreboardData;
-
-            const data = parseDisplayConfig(snapshot, savedScoreboardData);
-
-            if (!Array.isArray(data)) {
-                displayText(entity, snapshot, "§cBroken Floating Scoreboard§r\n§7Missing scoreboard data");
-                continue;
-            }
-
-            if (stored !== savedScoreboardData) {
-                entity.setDynamicProperty("lilytext:scoreboardData", savedScoreboardData);
-            }
-
-            if (!frame.boards) frame.boards = new Map();
-            if (frame.boards.has(savedScoreboardData)) {
-                displayText(entity, snapshot, frame.boards.get(savedScoreboardData));
-                continue;
-            }
-
-            const scoreboardObjective = getFrameObjective(data[0], frame);
-
-            if (!scoreboardObjective) {
-                displayText(entity, snapshot, `§cMissing Objective§r\n§7${data[0] ?? "Unknown Objective"}`);
-                continue;
-            }
-
-            const maxPlayers = Number(data[6]) || 8;
-            const scoreboardScores = rankedRows(
-                getScoreRows(scoreboardObjective, frame, Boolean(data[7])),
-                frame,
-                Boolean(data[1]),
-                maxPlayers,
-            );
-            const objectiveId = scoreboardObjective.id;
-            const enumeratePlayers = data[2];
-            const enumerationColor = data[3] ?? "";
-            const playerNameColor = data[4] ?? "";
-            const scoreColor = data[5] ?? "";
-            const showPlayerScore = data[9] !== false;
-
-            const enumerationBold = data[10] === true;
-            const playerNameBold = data[11] === true;
-            const scoreBold = data[12] === true;
-
-            const customTitle = typeof data[8] === "string" && data[8].trim() !== "" ? data[8] : scoreboardObjective.displayName;
-
-            const text =
-                customTitle +
-                "§r\n" +
-                scoreboardScores
-                    .slice(0, maxPlayers)
-                    .map(({ participant, score, displayName }, i) => {
-                        const numberStyle = enumerationColor + (enumerationBold ? "§l" : "");
-                        const playerStyle = playerNameColor + (playerNameBold ? "§l" : "");
-                        const scoreStyle = scoreColor + (scoreBold ? "§l" : "");
-
-                        const numberText = enumeratePlayers ? `${numberStyle}${i + 1}. §r` : "";
-                        const playerText = `${playerStyle}${formatParticipantName(participant, displayName)}§r`;
-                        const scoreText = showPlayerScore ? ` ${scoreStyle}${formatScoreForObjective(score, objectiveId)}§r` : "";
-
-                        return `${numberText}${playerText}${scoreText}`;
-                    })
-                    .join("\n");
-            frame.boards.set(savedScoreboardData, text);
-            displayText(entity, snapshot, text);
+            // An error in one board must not block other players' displays.
+            if (!entry.failed) console.warn(`[LilyText] Failed to update floating text: ${error}`);
+            entry.failed = true;
         }
     }
 }, 1);
@@ -1569,7 +1696,7 @@ function saveScriptEventBackup(entity, type) {
         const scoreTextData = entity.getDynamicProperty("lilytext:scoreTextData");
         const blinkingScoreTextData = entity.getDynamicProperty("lilytext:blinkingScoreTextData");
 
-        saveFloatingTextSnapshotToWorld({
+        const backup = {
             backupId,
             type,
             dimensionId: getShortDimensionId(entity.dimension),
@@ -1583,7 +1710,9 @@ function saveScriptEventBackup(entity, type) {
             scoreTextData: typeof scoreTextData === "string" ? scoreTextData : undefined,
             blinkingScoreTextData: typeof blinkingScoreTextData === "string" ? blinkingScoreTextData : undefined,
             uiDeleted: false,
-        });
+        };
+        rememberSavedText(entity, backup);
+        saveFloatingTextSnapshotToWorld(backup);
     } catch (error) {
         console.warn(`[LilyText ScriptEvent] Failed to save backup: ${error}`);
     }
