@@ -130,22 +130,21 @@ function saveNameDatabase(nameDataBase) {
 
     const chunks = [];
     let currentChunk = {};
+    // Measure each JSON entry once. Braces and commas count toward the same
+    // 30,000-character limit as JSON.stringify on the complete chunk.
+    let chunkLength = 2;
 
     for (const [key, value] of entries) {
-        const testChunk = { ...currentChunk, [key]: value };
-        const testString = JSON.stringify(testChunk);
-
-        if (testString.length > NAME_DATABASE_MAX_CHARS && Object.keys(currentChunk).length > 0) {
+        const entryLength = JSON.stringify({ [key]: value }).length - 2;
+        if (chunkLength > 2 && chunkLength + 1 + entryLength > NAME_DATABASE_MAX_CHARS) {
             chunks.push(currentChunk);
-            currentChunk = { [key]: value };
-        } else {
-            currentChunk[key] = value;
+            currentChunk = {};
+            chunkLength = 2;
         }
+        currentChunk[key] = value;
+        chunkLength += (chunkLength > 2 ? 1 : 0) + entryLength;
     }
-
-    if (Object.keys(currentChunk).length > 0 || chunks.length === 0) {
-        chunks.push(currentChunk);
-    }
+    chunks.push(currentChunk);
 
     world.setDynamicProperty(NAME_DATABASE_COUNT_PROPERTY, chunks.length);
 
@@ -159,13 +158,18 @@ function saveNameDatabase(nameDataBase) {
     }
 }
 
-function renderBlinkingScoreText(entity, snapshot) {
-    const savedBlinkingData = entity.getDynamicProperty("lilytext:blinkingScoreTextData") ?? snapshot?.blinkingScoreTextData;
+function displayText(entity, snapshot, text) {
+    if (snapshot?.nameTag !== text) entity.nameTag = text;
+}
+
+function renderBlinkingScoreText(entity, snapshot, frame) {
+    const stored = entity.getDynamicProperty("lilytext:blinkingScoreTextData");
+    const savedBlinkingData = stored ?? snapshot?.blinkingScoreTextData;
 
     const data = safeJsonParse(savedBlinkingData, null);
 
     if (!Array.isArray(data)) {
-        entity.nameTag = "§cBroken Blinking Text§r\n§7Missing blinking text data";
+        displayText(entity, snapshot, "§cBroken Blinking Text§r\n§7Missing blinking text data");
 
         return;
     }
@@ -174,14 +178,14 @@ function renderBlinkingScoreText(entity, snapshot) {
     const secondText = String(data[1] ?? "");
     const swapTicks = Math.max(1, Math.floor(Number(data[2]) || 20));
 
-    if (entity.getDynamicProperty("lilytext:blinkingScoreTextData") !== savedBlinkingData) {
+    if (stored !== savedBlinkingData) {
         entity.setDynamicProperty("lilytext:blinkingScoreTextData", savedBlinkingData);
     }
 
     const showSecondText = Math.floor(floatingTextTick / swapTicks) % 2 === 1;
     const template = showSecondText ? secondText : firstText;
 
-    entity.nameTag = renderScoreTextTemplate(template);
+    displayText(entity, snapshot, renderScoreTextTemplate(template, frame));
 }
 
 function getFloatingTextBackupKey(backupId) {
@@ -199,14 +203,26 @@ function createFloatingTextBackupId() {
     return `${Date.now().toString(36)}_${Math.floor(Math.random() * 999999999).toString(36)}`;
 }
 
-function getFloatingTextBackup(backupId) {
+function getFloatingTextBackup(backupId, cache) {
     if (typeof backupId !== "string" || backupId.length === 0) return null;
 
     const backupKey = getFloatingTextBackupKey(backupId);
-    const backup = safeJsonParse(world.getDynamicProperty(backupKey), null);
+    // Always check storage. Reuse parsing only for a byte-for-byte identical,
+    // valid per-text record. Missing or corrupt data still tries the legacy path.
+    const raw = world.getDynamicProperty(backupKey);
+    if (cache.backup && cache.raw === raw) return cache.backup;
+
+    const backup = safeJsonParse(raw, null);
 
     if (backup && typeof backup === "object" && !Array.isArray(backup)) {
-        return backup;
+        cache.raw = raw;
+        cache.backup = {
+            scoreboardData: backup.scoreboardData,
+            scoreTextData: backup.scoreTextData,
+            blinkingScoreTextData: backup.blinkingScoreTextData,
+        };
+
+        return cache.backup;
     }
 
     // Legacy fallback for worlds that have not migrated yet.
@@ -350,7 +366,9 @@ function takeFloatingTextSnapshot(entity, createBackupId = true) {
         backupId = getOrCreateFloatingTextBackupId(entity);
     }
 
-    const oldBackup = getFloatingTextBackup(backupId);
+    // This cache lives only as long as the in-memory snapshot, never in the save.
+    const backupCache = floatingTextSnapshots.get(entity.id)?.backupCache ?? {};
+    const oldBackup = getFloatingTextBackup(backupId, backupCache);
     const location = entity.location;
 
     const scoreboardData = entity.getDynamicProperty("lilytext:scoreboardData");
@@ -358,6 +376,7 @@ function takeFloatingTextSnapshot(entity, createBackupId = true) {
     const blinkingScoreTextData = entity.getDynamicProperty("lilytext:blinkingScoreTextData");
 
     return {
+        backupCache,
         backupId,
         type: getFloatingTextType(entity),
         dimensionId: getShortDimensionId(entity.dimension),
@@ -385,7 +404,7 @@ function cacheFloatingTextSnapshot(entity) {
     // Memory cache updates every tick so /kill protection still works instantly.
     floatingTextSnapshots.set(entity.id, snapshot);
 
-    // World dynamic-property backup only saves once per second.
+    // Keep the existing 200-tick persistent backup schedule.
     if (floatingTextTick % 200 === 0) {
         try {
             saveFloatingTextSnapshotToWorld(snapshot);
@@ -514,10 +533,10 @@ world.beforeEvents.playerLeave.subscribe(({ player }) => {
     }
 });
 
-function formatParticipantName({ displayName, id }) {
+function formatParticipantName(participant, displayName = participant.displayName) {
     if (displayName !== "commands.scoreboard.players.offlinePlayerName") return displayName;
 
-    const playerId = id?.toString?.() ?? "unknown";
+    const playerId = participant.id?.toString?.() ?? "unknown";
 
     return nameDataBase.get(playerId) ?? `unregistered-${playerId}`;
 }
@@ -534,16 +553,71 @@ function getParticipantRealName(participant) {
     return formatParticipantName(participant);
 }
 
-function getCleanObjectiveScores(objective) {
-    try {
-        return objective.getScores().filter(({ participant }) => {
-            const displayName = String(participant.displayName ?? "");
+function getOnlineNames(frame) {
+    if (!frame.online) frame.online = new Set(world.getPlayers().map((player) => player.name));
 
-            return !displayName.startsWith("#");
-        });
+    return frame.online;
+}
+
+function getScoreRows(objective, frame, onlineOnly = false) {
+    const id = objective.id;
+    if (!frame.rows) frame.rows = new Map();
+
+    let group = frame.rows.get(id);
+    if (!group) {
+        const rows = [];
+        const scores = objective.getScores();
+
+        for (let i = 0; i < scores.length; i++) {
+            const info = scores[i];
+            const participant = info.participant;
+            const displayName = participant.displayName;
+            if (String(displayName ?? "").startsWith("#")) continue;
+            rows.push({ participant, displayName, info });
+        }
+        group = { rows };
+        frame.rows.set(id, group);
+    }
+
+    const slot = onlineOnly ? "online" : "all";
+    if (!group[slot]) {
+        const online = onlineOnly ? getOnlineNames(frame) : null;
+        const selected = online
+            ? group.rows.filter((row) => online.has(formatParticipantName(row.participant, row.displayName)))
+            : group.rows;
+
+        // Only cross the native score getter once for each included entry.
+        // Overlapping boards share numeric values, never last tick's scores.
+        for (const row of selected) {
+            if (row.info) {
+                row.score = row.info.score;
+                row.info = undefined;
+            }
+        }
+        group[slot] = selected;
+    }
+
+    return group[slot];
+}
+
+function getCleanObjectiveScores(objective, frame) {
+    try {
+        return getScoreRows(objective, frame);
     } catch {
         return [];
     }
+}
+
+function getLeaderboardRows(objective, frame, descending, onlineOnly) {
+    const rows = getScoreRows(objective, frame, onlineOnly);
+    const slot = descending ? "descending" : "ascending";
+    if (!frame[slot]) frame[slot] = new Map();
+
+    const rankings = frame[slot];
+    // Sort a copy in the requested direction to retain the original tie order.
+    if (!rankings.has(rows)) rankings.set(rows, getSortedScores(rows, descending ? "best" : "worst"));
+
+    return rankings.get(rows);
 }
 
 function isRealPlayerParticipant(participant, onlinePlayerNames) {
@@ -562,17 +636,14 @@ function isRealPlayerParticipant(participant, onlinePlayerNames) {
 }
 
 function filterScoresByTargetType(scores, targetType, onlinePlayerNames) {
-    return scores.filter(({ participant }) => {
-        const participantName = getParticipantRealName(participant);
+    return scores.filter(({ participant, displayName }) => {
+        const participantName = formatParticipantName(participant, displayName);
         const isRealPlayer = isRealPlayerParticipant(participant, onlinePlayerNames);
         const isOnlinePlayer = isRealPlayer && onlinePlayerNames.has(participantName);
         const isOfflinePlayer = isRealPlayer && !onlinePlayerNames.has(participantName);
         const isFakePlayer = !isRealPlayer;
 
         switch (targetType) {
-            case "player":
-                return true;
-
             case "realplayer":
                 return isRealPlayer;
 
@@ -592,15 +663,9 @@ function filterScoresByTargetType(scores, targetType, onlinePlayerNames) {
 }
 
 function getSortedScores(scores, direction = "best") {
-    const sortedScores = [...scores];
+    const ascending = direction === "worst" || direction === "bottom";
 
-    sortedScores.sort((a, b) => {
-        if (direction === "worst" || direction === "bottom") return a.score - b.score;
-
-        return b.score - a.score;
-    });
-
-    return sortedScores;
+    return scores.slice().sort(ascending ? (a, b) => a.score - b.score : (a, b) => b.score - a.score);
 }
 
 function getScoreMedian(scores) {
@@ -617,9 +682,13 @@ function getScoreMedian(scores) {
     return (values[middle - 1] + values[middle]) / 2;
 }
 
-function getSpecialScoreTextValue(selector, objective) {
-    const onlinePlayerNames = new Set(world.getPlayers().map((player) => player.name));
-    const allScores = getCleanObjectiveScores(objective);
+function getSpecialScoreTextValue(selector, objective, frame) {
+    // Literal [name:objective] references need only getScore(name).
+    function scoresFor(targetType) {
+        const scores = getCleanObjectiveScores(objective, frame);
+
+        return targetType === "player" ? scores : filterScoresByTargetType(scores, targetType, getOnlineNames(frame));
+    }
 
     // best.player / worst.player / best.player.name / worst.player.name
     const bestWorstMatch = selector.match(/^(best|worst)\.(player|realplayer|fakeplayer|onlineplayer|offlineplayer)(\.name)?$/);
@@ -629,7 +698,7 @@ function getSpecialScoreTextValue(selector, objective) {
         const targetType = bestWorstMatch[2];
         const wantsName = bestWorstMatch[3] === ".name";
 
-        const scores = getSortedScores(filterScoresByTargetType(allScores, targetType, onlinePlayerNames), mode);
+        const scores = scoresFor(targetType);
 
         if (scores.length === 0) {
             return {
@@ -638,7 +707,13 @@ function getSpecialScoreTextValue(selector, objective) {
             };
         }
 
-        const selected = scores[0];
+        // Strict comparisons preserve the first participant in a tie.
+        let selected = scores[0];
+
+        for (let i = 1; i < scores.length; i++) {
+            const next = scores[i];
+            if (mode === "best" ? next.score > selected.score : next.score < selected.score) selected = next;
+        }
 
         return {
             matched: true,
@@ -652,7 +727,7 @@ function getSpecialScoreTextValue(selector, objective) {
     if (listMatch) {
         const targetType = listMatch[1];
 
-        const scores = getSortedScores(filterScoresByTargetType(allScores, targetType, onlinePlayerNames), "best");
+        const scores = getSortedScores(scoresFor(targetType), "best");
 
         return {
             matched: true,
@@ -667,8 +742,7 @@ function getSpecialScoreTextValue(selector, objective) {
         const statType = statMatch[1];
         const targetType = statMatch[2];
 
-        const scores = filterScoresByTargetType(allScores, targetType, onlinePlayerNames);
-        const values = scores.map(({ score }) => score);
+        const scores = scoresFor(targetType);
 
         if (statType === "count") {
             return {
@@ -688,18 +762,18 @@ function getSpecialScoreTextValue(selector, objective) {
             return {
                 matched: true,
                 value: formatScoreForObjective(
-                    values.reduce((total, score) => total + score, 0),
+                    scores.reduce((total, row) => total + row.score, 0),
                     objective.id,
                 ),
             };
         }
 
         if (statType === "average") {
-            const sum = values.reduce((total, score) => total + score, 0);
+            const sum = scores.reduce((total, row) => total + row.score, 0);
 
             return {
                 matched: true,
-                value: formatScoreForObjective(sum / values.length, objective.id),
+                value: formatScoreForObjective(sum / scores.length, objective.id),
             };
         }
 
@@ -711,9 +785,13 @@ function getSpecialScoreTextValue(selector, objective) {
         }
 
         if (statType === "range") {
-            const sortedScores = getSortedScores(scores, "best");
-            const bestScore = sortedScores[0].score;
-            const worstScore = sortedScores[sortedScores.length - 1].score;
+            let bestScore = scores[0].score;
+            let worstScore = bestScore;
+
+            for (const { score } of scores) {
+                if (score > bestScore) bestScore = score;
+                if (score < worstScore) worstScore = score;
+            }
 
             return {
                 matched: true,
@@ -732,7 +810,7 @@ function getSpecialScoreTextValue(selector, objective) {
         const targetType = topBottomMatch[3];
         const wantsNames = topBottomMatch[4] === ".name" || topBottomMatch[4] === ".names";
 
-        const scores = getSortedScores(filterScoresByTargetType(allScores, targetType, onlinePlayerNames), direction).slice(0, amount);
+        const scores = getSortedScores(scoresFor(targetType), direction).slice(0, amount);
 
         if (scores.length === 0) {
             return {
@@ -757,14 +835,14 @@ function getSpecialScoreTextValue(selector, objective) {
     };
 }
 
-function getScoreTextValue(playerNameOrSelector, objectiveId) {
+function getScoreTextValue(playerNameOrSelector, objectiveId, frame) {
     const objective = worldScoreboards.getObjective(objectiveId);
 
     if (!objective) {
         return `§c[missing objective: ${objectiveId}]§r`;
     }
 
-    const specialValue = getSpecialScoreTextValue(playerNameOrSelector, objective);
+    const specialValue = getSpecialScoreTextValue(playerNameOrSelector, objective, frame);
 
     if (specialValue.matched) {
         return specialValue.value;
@@ -855,7 +933,7 @@ function applyFormattingAfterNewlines(value, formattingCodes) {
     return String(value).replace(/\n/g, `\n${formattingCodes}`);
 }
 
-function renderScoreTextTemplate(template) {
+function renderScoreTextTemplate(template, frame) {
     return template.replace(/\[([^:\]\[]+):([^\]\[]+)\]/g, (match, playerName, objectiveId, offset, fullText) => {
         playerName = playerName.trim();
         objectiveId = objectiveId.trim();
@@ -863,7 +941,7 @@ function renderScoreTextTemplate(template) {
         if (playerName === "" || objectiveId === "") return match;
 
         const formattingCodes = getActiveFormattingCodes(fullText.slice(0, offset));
-        const value = getScoreTextValue(playerName, objectiveId);
+        const value = getScoreTextValue(playerName, objectiveId, frame);
 
         return applyFormattingAfterNewlines(value, formattingCodes);
     });
@@ -871,6 +949,9 @@ function renderScoreTextTemplate(template) {
 
 system.runInterval(() => {
     floatingTextTick++;
+    // Shared only during this synchronous render. The next tick sees all edits,
+    // joins, renames and score changes, including changes by other packs.
+    const frame = {};
 
     for (const dimension of dimensions)
         for (const entity of dimension.getEntities({ type: "minecraft:egg", families: ["floating_text"] })) {
@@ -880,23 +961,24 @@ system.runInterval(() => {
             if (floatingTextType === FLOATING_TEXT_TYPE_SCORE_TEXT) {
                 if (floatingTextTick % 20 !== 0) continue;
 
-                const template = entity.getDynamicProperty("lilytext:scoreTextData") ?? snapshot?.scoreTextData;
+                const stored = entity.getDynamicProperty("lilytext:scoreTextData");
+                const template = stored ?? snapshot?.scoreTextData;
 
                 if (typeof template !== "string") {
-                    entity.nameTag = "§cBroken Score Text§r\n§7Missing template data";
+                    displayText(entity, snapshot, "§cBroken Score Text§r\n§7Missing template data");
                     continue;
                 }
 
-                if (entity.getDynamicProperty("lilytext:scoreTextData") !== template) {
+                if (stored !== template) {
                     entity.setDynamicProperty("lilytext:scoreTextData", template);
                 }
 
-                entity.nameTag = renderScoreTextTemplate(template);
+                displayText(entity, snapshot, renderScoreTextTemplate(template, frame));
                 continue;
             }
 
             if (floatingTextType === FLOATING_TEXT_TYPE_BLINKING_SCORE_TEXT) {
-                renderBlinkingScoreText(entity, snapshot);
+                renderBlinkingScoreText(entity, snapshot, frame);
                 continue;
             }
 
@@ -904,42 +986,29 @@ system.runInterval(() => {
 
             if (floatingTextTick % 20 !== 0) continue;
 
-            const savedScoreboardData = entity.getDynamicProperty("lilytext:scoreboardData") ?? snapshot?.scoreboardData;
+            const stored = entity.getDynamicProperty("lilytext:scoreboardData");
+            const savedScoreboardData = stored ?? snapshot?.scoreboardData;
 
             const data = safeJsonParse(savedScoreboardData, null);
 
             if (!Array.isArray(data)) {
-                entity.nameTag = "§cBroken Floating Scoreboard§r\n§7Missing scoreboard data";
+                displayText(entity, snapshot, "§cBroken Floating Scoreboard§r\n§7Missing scoreboard data");
                 continue;
             }
 
-            if (entity.getDynamicProperty("lilytext:scoreboardData") !== savedScoreboardData) {
+            if (stored !== savedScoreboardData) {
                 entity.setDynamicProperty("lilytext:scoreboardData", savedScoreboardData);
             }
 
             const scoreboardObjective = worldScoreboards.getObjective(data[0]);
 
             if (!scoreboardObjective) {
-                entity.nameTag = `§cMissing Objective§r\n§7${data[0] ?? "Unknown Objective"}`;
+                displayText(entity, snapshot, `§cMissing Objective§r\n§7${data[0] ?? "Unknown Objective"}`);
                 continue;
             }
 
-            const onlyOnlinePlayers = Boolean(data[7]);
-            const onlinePlayerNames = onlyOnlinePlayers ? new Set(world.getPlayers().map((player) => player.name)) : null;
-
-            const scoreboardScores = scoreboardObjective.getScores().filter(({ participant }) => {
-                if (participant.displayName.startsWith("#")) return false;
-
-                if (!onlyOnlinePlayers) return true;
-
-                const displayName = formatParticipantName(participant);
-
-                return onlinePlayerNames.has(displayName);
-            });
-
-            if (!data[1]) scoreboardScores.sort((a, b) => a.score - b.score);
-            else scoreboardScores.sort((a, b) => b.score - a.score);
-
+            const scoreboardScores = getLeaderboardRows(scoreboardObjective, frame, Boolean(data[1]), Boolean(data[7]));
+            const objectiveId = scoreboardObjective.id;
             const enumeratePlayers = data[2];
             const enumerationColor = data[3] ?? "";
             const playerNameColor = data[4] ?? "";
@@ -953,25 +1022,24 @@ system.runInterval(() => {
 
             const customTitle = typeof data[8] === "string" && data[8].trim() !== "" ? data[8] : scoreboardObjective.displayName;
 
-            entity.nameTag =
+            const text =
                 customTitle +
                 "§r\n" +
                 scoreboardScores
                     .slice(0, maxPlayers)
-                    .map(({ participant, score }, i) => {
+                    .map(({ participant, score, displayName }, i) => {
                         const numberStyle = enumerationColor + (enumerationBold ? "§l" : "");
                         const playerStyle = playerNameColor + (playerNameBold ? "§l" : "");
                         const scoreStyle = scoreColor + (scoreBold ? "§l" : "");
 
                         const numberText = enumeratePlayers ? `${numberStyle}${i + 1}. §r` : "";
-                        const playerText = `${playerStyle}${formatParticipantName(participant)}§r`;
-                        const scoreText = showPlayerScore
-                            ? ` ${scoreStyle}${formatScoreForObjective(score, scoreboardObjective.id)}§r`
-                            : "";
+                        const playerText = `${playerStyle}${formatParticipantName(participant, displayName)}§r`;
+                        const scoreText = showPlayerScore ? ` ${scoreStyle}${formatScoreForObjective(score, objectiveId)}§r` : "";
 
                         return `${numberText}${playerText}${scoreText}`;
                     })
                     .join("\n");
+            displayText(entity, snapshot, text);
         }
 }, 1);
 
