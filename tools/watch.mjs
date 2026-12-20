@@ -4,6 +4,7 @@ import {
     lstatSync,
     mkdirSync,
     mkdtempSync,
+    readdirSync,
     readFileSync,
     realpathSync,
     renameSync,
@@ -11,9 +12,9 @@ import {
     watch,
     writeFileSync,
 } from "node:fs";
-import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { parseArgs } from "node:util";
-import { debugName, minecraftRoot, readProject, readTree, root } from "./project.mjs";
+import { debugName, minecraftRoot, packId, readProject, readTree, root } from "./project.mjs";
 import { validate } from "./validate.mjs";
 
 function digest(files) {
@@ -28,6 +29,47 @@ function contains(parent, child) {
     const part = relative(parent, child);
 
     return !isAbsolute(part) && part !== ".." && !part.startsWith(".." + sep);
+}
+
+// Look only in the selected edition's development_behavior_packs directory.
+// A matching UUID identifies the pack. Only identical files are safe to adopt automatically.
+function adoptPreviousFolder(parent, dest, next) {
+    const matches = [];
+
+    for (const entry of readdirSync(parent, { withFileTypes: true })) {
+        if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+
+        const dir = join(parent, entry.name);
+        if (relative(dest, dir) === "") continue;
+
+        const path = join(dir, "manifest.json");
+        if (!existsSync(path) || !lstatSync(path).isFile()) continue;
+
+        let manifest;
+        try {
+            manifest = JSON.parse(readFileSync(path, "utf8").replace(/^\uFEFF/, ""));
+        } catch (error) {
+            if (error instanceof SyntaxError) continue;
+            throw error;
+        }
+        if (String(manifest?.header?.uuid).toLowerCase() === packId) matches.push(dir);
+    }
+    if (!matches.length) return false;
+    if (matches.length > 1 || existsSync(dest)) {
+        const paths = existsSync(dest) ? [dest, ...matches] : matches;
+        throw new Error(
+            "Duplicate development packs. Back up and move extra copies outside Minecraft before retrying:\n" + paths.join("\n"),
+        );
+    }
+
+    const [old] = matches;
+    if (digest(readTree(old)) !== next) {
+        throw new Error("Another development copy has different files. Back it up and move it outside Minecraft before retrying: " + old);
+    }
+    renameSync(old, dest);
+    console.log("Renamed " + old + " to " + dest);
+
+    return true;
 }
 
 export function syncPack(mc, base = root) {
@@ -45,6 +87,13 @@ export function syncPack(mc, base = root) {
     const dest = join(parent, debugName);
     const state = join(project, ".local", createHash("sha256").update(dest).digest("hex") + ".txt");
     const next = digest(files);
+    if (adoptPreviousFolder(parent, dest, next)) {
+        mkdirSync(dirname(state), { recursive: true });
+        writeFileSync(state, next);
+
+        return true;
+    }
+
     const existing = existsSync(dest);
     if (existing) {
         const previous = digest(readTree(dest));
@@ -90,8 +139,8 @@ if (import.meta.main) {
         options: { preview: { type: "boolean" }, once: { type: "boolean" }, "minecraft-path": { type: "string" } },
     });
     const mc = minecraftRoot({ preview: values.preview, override: values["minecraft-path"] });
-    const destination = join(mc, "development_behavior_packs", debugName);
-    const sync = () => console.log(syncPack(mc) ? "Synced " + destination : "Up to date: " + basename(destination));
+    const destination = join(existsSync(mc) ? realpathSync(mc) : mc, "development_behavior_packs", debugName);
+    const sync = () => console.log((syncPack(mc) ? "Synced " : "Up to date: ") + destination);
     sync();
     if (!values.once) {
         let timer;
