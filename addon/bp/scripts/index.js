@@ -162,11 +162,26 @@ function displayText(entity, snapshot, text) {
     if (snapshot?.nameTag !== text) entity.nameTag = text;
 }
 
+// Retain at most one valid parsed configuration per snapshot. Only exact
+// string matches are reusable. Invalid data keeps its existing error path.
+function parseDisplayConfig(snapshot, raw) {
+    const cache = snapshot.backupCache;
+    if (typeof raw === "string" && cache.configRaw === raw) return cache.config;
+
+    const data = safeJsonParse(raw, null);
+    if (typeof raw === "string" && Array.isArray(data)) {
+        cache.configRaw = raw;
+        cache.config = data;
+    }
+
+    return data;
+}
+
 function renderBlinkingScoreText(entity, snapshot, frame) {
-    const stored = entity.getDynamicProperty("lilytext:blinkingScoreTextData");
+    const stored = snapshot.storedData;
     const savedBlinkingData = stored ?? snapshot?.blinkingScoreTextData;
 
-    const data = safeJsonParse(savedBlinkingData, null);
+    const data = parseDisplayConfig(snapshot, savedBlinkingData);
 
     if (!Array.isArray(data)) {
         displayText(entity, snapshot, "§cBroken Blinking Text§r\n§7Missing blinking text data");
@@ -203,7 +218,7 @@ function createFloatingTextBackupId() {
     return `${Date.now().toString(36)}_${Math.floor(Math.random() * 999999999).toString(36)}`;
 }
 
-function getFloatingTextBackup(backupId, cache) {
+function getFloatingTextBackup(backupId, cache, frame) {
     if (typeof backupId !== "string" || backupId.length === 0) return null;
 
     const backupKey = getFloatingTextBackupKey(backupId);
@@ -226,7 +241,11 @@ function getFloatingTextBackup(backupId, cache) {
     }
 
     // Legacy fallback for worlds that have not migrated yet.
-    const legacyBackups = loadLegacyFloatingTextBackups();
+    cache.raw = undefined;
+    cache.backup = undefined;
+    if (frame && !frame.legacyBackups) frame.legacyBackups = loadLegacyFloatingTextBackups();
+
+    const legacyBackups = frame?.legacyBackups ?? loadLegacyFloatingTextBackups();
     const legacyBackup = legacyBackups[backupId];
 
     if (legacyBackup && typeof legacyBackup === "object" && !Array.isArray(legacyBackup)) {
@@ -290,7 +309,7 @@ function getOrCreateFloatingTextBackupId(entity) {
     return backupId;
 }
 
-function saveFloatingTextSnapshotToWorld(snapshot) {
+function saveFloatingTextSnapshotToWorld(snapshot, currentRaw) {
     if (!snapshot?.backupId) return;
     if (snapshot.uiDeleted) return;
 
@@ -306,7 +325,12 @@ function saveFloatingTextSnapshotToWorld(snapshot) {
         uiDeleted: false,
     };
 
-    world.setDynamicProperty(getFloatingTextBackupKey(snapshot.backupId), JSON.stringify(backup));
+    const encoded = JSON.stringify(backup);
+    // Only the periodic path supplies a verified value from this tick.
+    // Event-driven saves always write, including recovery after a death.
+    if (encoded !== currentRaw) world.setDynamicProperty(getFloatingTextBackupKey(snapshot.backupId), encoded);
+
+    return encoded;
 }
 
 function getShortDimensionId(dimension) {
@@ -357,8 +381,9 @@ function getFloatingTextSpawnEvent(type) {
     }
 }
 
-function takeFloatingTextSnapshot(entity, createBackupId = true) {
-    if (!isFloatingTextEntity(entity)) return null;
+function takeFloatingTextSnapshot(entity, createBackupId, frame, dimensionId) {
+    // The tick query already filters on type and family. Removal events do not.
+    if (!frame && !isFloatingTextEntity(entity)) return null;
 
     let backupId = entity.getDynamicProperty(FLOATING_TEXT_BACKUP_ID_PROPERTY);
 
@@ -367,39 +392,62 @@ function takeFloatingTextSnapshot(entity, createBackupId = true) {
     }
 
     // This cache lives only as long as the in-memory snapshot, never in the save.
-    const backupCache = floatingTextSnapshots.get(entity.id)?.backupCache ?? {};
-    const oldBackup = getFloatingTextBackup(backupId, backupCache);
+    const previous = floatingTextSnapshots.get(entity.id);
+    const backupCache = previous?.backupCache ?? {};
+    const oldBackup = getFloatingTextBackup(backupId, backupCache, frame);
     const location = entity.location;
 
-    const scoreboardData = entity.getDynamicProperty("lilytext:scoreboardData");
-    const scoreTextData = entity.getDynamicProperty("lilytext:scoreTextData");
-    const blinkingScoreTextData = entity.getDynamicProperty("lilytext:blinkingScoreTextData");
+    const board = entity.getDynamicProperty("lilytext:scoreboardData");
+    const text = entity.getDynamicProperty("lilytext:scoreTextData");
+    const blinking = entity.getDynamicProperty("lilytext:blinkingScoreTextData");
+
+    const type = getFloatingTextType(entity);
+    // Keep the live value separate from fallback data to repair missing properties.
+    const storedData = type === FLOATING_TEXT_TYPE_SCOREBOARD ? board : type === FLOATING_TEXT_TYPE_SCORE_TEXT ? text : blinking;
+    const scoreboardData = typeof board === "string" ? board : oldBackup?.scoreboardData;
+    const scoreTextData = typeof text === "string" ? text : oldBackup?.scoreTextData;
+    const blinkingScoreTextData = typeof blinking === "string" ? blinking : oldBackup?.blinkingScoreTextData;
+    const nameTag = entity.nameTag;
+    const uiDeleted = entity.hasTag(FLOATING_TEXT_UI_DELETE_TAG) || entity.getDynamicProperty("lilytext:uiDelete") === true;
+    const dimension = dimensionId ?? getShortDimensionId(entity.dimension);
+
+    // Reuse an unchanged snapshot without mutating objects queued for death recovery.
+    if (
+        frame &&
+        previous &&
+        !previous.removed &&
+        previous.backupId === backupId &&
+        previous.type === type &&
+        previous.dimensionId === dimension &&
+        previous.location.x === location.x &&
+        previous.location.y === location.y &&
+        previous.location.z === location.z &&
+        previous.nameTag === nameTag &&
+        previous.storedData === storedData &&
+        previous.scoreboardData === scoreboardData &&
+        previous.scoreTextData === scoreTextData &&
+        previous.blinkingScoreTextData === blinkingScoreTextData &&
+        previous.uiDeleted === uiDeleted
+    )
+        return previous;
 
     return {
         backupCache,
+        storedData,
         backupId,
-        type: getFloatingTextType(entity),
-        dimensionId: getShortDimensionId(entity.dimension),
-        location: {
-            x: location.x,
-            y: location.y,
-            z: location.z,
-        },
-        nameTag: entity.nameTag,
-
-        scoreboardData: typeof scoreboardData === "string" ? scoreboardData : oldBackup?.scoreboardData,
-
-        scoreTextData: typeof scoreTextData === "string" ? scoreTextData : oldBackup?.scoreTextData,
-
-        blinkingScoreTextData: typeof blinkingScoreTextData === "string" ? blinkingScoreTextData : oldBackup?.blinkingScoreTextData,
-
-        uiDeleted: entity.hasTag(FLOATING_TEXT_UI_DELETE_TAG) || entity.getDynamicProperty("lilytext:uiDelete") === true,
+        type,
+        dimensionId: dimension,
+        location: { x: location.x, y: location.y, z: location.z },
+        nameTag,
+        scoreboardData,
+        scoreTextData,
+        blinkingScoreTextData,
+        uiDeleted,
     };
 }
 
-function cacheFloatingTextSnapshot(entity) {
-    const snapshot = takeFloatingTextSnapshot(entity, true);
-    if (!snapshot) return null;
+function cacheFloatingTextSnapshot(entity, frame, dimensionId) {
+    const snapshot = takeFloatingTextSnapshot(entity, true, frame, dimensionId);
 
     // Memory cache updates every tick so /kill protection still works instantly.
     floatingTextSnapshots.set(entity.id, snapshot);
@@ -407,7 +455,13 @@ function cacheFloatingTextSnapshot(entity) {
     // Keep the existing 200-tick persistent backup schedule.
     if (floatingTextTick % 200 === 0) {
         try {
-            saveFloatingTextSnapshotToWorld(snapshot);
+            // Snapshot fields are immutable between ticks. Any changed field
+            // creates a new snapshot without this marker. Storage was read
+            // above, so deletion or corruption always forces another save.
+            const raw = snapshot.backupCache.raw;
+            if (raw === undefined || raw !== snapshot.persistedRaw) {
+                snapshot.persistedRaw = saveFloatingTextSnapshotToWorld(snapshot, raw);
+            }
         } catch (error) {
             console.warn(`[LilyText] Failed to save floating text backup: ${error}`);
         }
@@ -450,10 +504,12 @@ world.beforeEvents.entityRemove.subscribe(({ removedEntity }) => {
     if (!snapshot) return;
 
     const removedEntityId = removedEntity.id;
+    snapshot.removed = true;
     floatingTextSnapshots.set(removedEntityId, snapshot);
 
     system.runTimeout(() => {
-        floatingTextSnapshots.delete(removedEntityId);
+        // Unloading and reloading the same entity must not erase a fresh snapshot.
+        if (floatingTextSnapshots.get(removedEntityId) === snapshot) floatingTextSnapshots.delete(removedEntityId);
     }, 200);
 });
 
@@ -608,26 +664,56 @@ function getCleanObjectiveScores(objective, frame) {
     }
 }
 
-function getLeaderboardRows(objective, frame, descending, onlineOnly) {
-    const rows = getScoreRows(objective, frame, onlineOnly);
+// Small leaderboards only need the first few entries. Insert after equal scores
+// to match the stable full sort, even on ties at the last displayed position.
+function leadingRows(rows, descending, limit) {
+    const best = [];
+
+    for (const row of rows) {
+        if (best.length === limit) {
+            const last = best[limit - 1].score;
+            if (descending ? row.score <= last : row.score >= last) continue;
+        }
+
+        let low = 0;
+        let high = best.length;
+
+        while (low < high) {
+            const middle = (low + high) >>> 1;
+            const score = best[middle].score;
+            if (descending ? row.score > score : row.score < score) high = middle;
+            else low = middle + 1;
+        }
+        if (best.length === limit) best.pop();
+        best.splice(low, 0, row);
+    }
+
+    return best;
+}
+
+function rankedRows(rows, frame, descending, limit = rows.length) {
     const slot = descending ? "descending" : "ascending";
     if (!frame[slot]) frame[slot] = new Map();
 
     const rankings = frame[slot];
-    // Sort a copy in the requested direction to retain the original tie order.
-    if (!rankings.has(rows)) rankings.set(rows, getSortedScores(rows, descending ? "best" : "worst"));
+    const cached = rankings.get(rows);
+    const small = Number.isInteger(limit) && limit > 0 && limit <= 32 && rows.length >= 4 * limit;
+    if (cached && (cached.length === rows.length || (small && cached.length >= limit))) return cached;
 
-    return rankings.get(rows);
+    // If another display requests a longer prefix, sort once for all remaining displays.
+    const ranked = small && !cached ? leadingRows(rows, descending, limit) : getSortedScores(rows, descending ? "best" : "worst");
+    rankings.set(rows, ranked);
+
+    return ranked;
 }
 
-function isRealPlayerParticipant(participant, onlinePlayerNames) {
+function isRealPlayerParticipant(participant, onlinePlayerNames, participantName) {
     const typeText = getParticipantTypeText(participant);
 
     if (typeText.includes("fake")) return false;
     if (typeText.includes("player")) return true;
 
     const participantId = participant.id?.toString?.();
-    const participantName = getParticipantRealName(participant);
 
     if (onlinePlayerNames.has(participantName)) return true;
     if (participantId && nameDataBase.has(participantId)) return true;
@@ -638,7 +724,7 @@ function isRealPlayerParticipant(participant, onlinePlayerNames) {
 function filterScoresByTargetType(scores, targetType, onlinePlayerNames) {
     return scores.filter(({ participant, displayName }) => {
         const participantName = formatParticipantName(participant, displayName);
-        const isRealPlayer = isRealPlayerParticipant(participant, onlinePlayerNames);
+        const isRealPlayer = isRealPlayerParticipant(participant, onlinePlayerNames, participantName);
         const isOnlinePlayer = isRealPlayer && onlinePlayerNames.has(participantName);
         const isOfflinePlayer = isRealPlayer && !onlinePlayerNames.has(participantName);
         const isFakePlayer = !isRealPlayer;
@@ -687,7 +773,14 @@ function getSpecialScoreTextValue(selector, objective, frame) {
     function scoresFor(targetType) {
         const scores = getCleanObjectiveScores(objective, frame);
 
-        return targetType === "player" ? scores : filterScoresByTargetType(scores, targetType, getOnlineNames(frame));
+        if (targetType === "player") return scores;
+        if (!frame.filters) frame.filters = new Map();
+        if (!frame.filters.has(scores)) frame.filters.set(scores, new Map());
+
+        const filters = frame.filters.get(scores);
+        if (!filters.has(targetType)) filters.set(targetType, filterScoresByTargetType(scores, targetType, getOnlineNames(frame)));
+
+        return filters.get(targetType);
     }
 
     // best.player / worst.player / best.player.name / worst.player.name
@@ -727,7 +820,7 @@ function getSpecialScoreTextValue(selector, objective, frame) {
     if (listMatch) {
         const targetType = listMatch[1];
 
-        const scores = getSortedScores(scoresFor(targetType), "best");
+        const scores = rankedRows(scoresFor(targetType), frame, true);
 
         return {
             matched: true,
@@ -810,7 +903,7 @@ function getSpecialScoreTextValue(selector, objective, frame) {
         const targetType = topBottomMatch[3];
         const wantsNames = topBottomMatch[4] === ".name" || topBottomMatch[4] === ".names";
 
-        const scores = getSortedScores(scoresFor(targetType), direction).slice(0, amount);
+        const scores = rankedRows(scoresFor(targetType), frame, direction === "top", amount).slice(0, amount);
 
         if (scores.length === 0) {
             return {
@@ -835,8 +928,15 @@ function getSpecialScoreTextValue(selector, objective, frame) {
     };
 }
 
+function getFrameObjective(id, frame) {
+    if (!frame.objectives) frame.objectives = new Map();
+    if (!frame.objectives.has(id)) frame.objectives.set(id, worldScoreboards.getObjective(id));
+
+    return frame.objectives.get(id);
+}
+
 function getScoreTextValue(playerNameOrSelector, objectiveId, frame) {
-    const objective = worldScoreboards.getObjective(objectiveId);
+    const objective = getFrameObjective(objectiveId, frame);
 
     if (!objective) {
         return `§c[missing objective: ${objectiveId}]§r`;
@@ -857,37 +957,38 @@ function getScoreTextValue(playerNameOrSelector, objectiveId, frame) {
     }
 }
 
+const colorCodes = new Set([
+    "0",
+    "1",
+    "2",
+    "3",
+    "4",
+    "5",
+    "6",
+    "7",
+    "8",
+    "9",
+    "a",
+    "b",
+    "c",
+    "d",
+    "e",
+    "f",
+    "g",
+    "h",
+    "i",
+    "j",
+    "m",
+    "n",
+    "p",
+    "q",
+    "s",
+    "t",
+    "u",
+]);
+
 function getActiveFormattingCodes(text) {
     const activeCodes = [];
-    const colorCodes = new Set([
-        "0",
-        "1",
-        "2",
-        "3",
-        "4",
-        "5",
-        "6",
-        "7",
-        "8",
-        "9",
-        "a",
-        "b",
-        "c",
-        "d",
-        "e",
-        "f",
-        "g",
-        "h",
-        "i",
-        "j",
-        "m",
-        "n",
-        "p",
-        "q",
-        "s",
-        "t",
-        "u",
-    ]);
 
     for (let i = 0; i < text.length - 1; i++) {
         if (text[i] !== "§") continue;
@@ -940,10 +1041,17 @@ function renderScoreTextTemplate(template, frame) {
 
         if (playerName === "" || objectiveId === "") return match;
 
-        const formattingCodes = getActiveFormattingCodes(fullText.slice(0, offset));
-        const value = getScoreTextValue(playerName, objectiveId, frame);
+        // Cache the raw value, since identical placeholders can have different colors.
+        if (!frame.values) frame.values = new Map();
+        if (!frame.values.has(objectiveId)) frame.values.set(objectiveId, new Map());
 
-        return applyFormattingAfterNewlines(value, formattingCodes);
+        const values = frame.values.get(objectiveId);
+        if (!values.has(playerName)) values.set(playerName, getScoreTextValue(playerName, objectiveId, frame));
+
+        const value = values.get(playerName);
+        if (!String(value).includes("\n")) return value;
+
+        return applyFormattingAfterNewlines(value, getActiveFormattingCodes(fullText.slice(0, offset)));
     });
 }
 
@@ -953,15 +1061,20 @@ system.runInterval(() => {
     // joins, renames and score changes, including changes by other packs.
     const frame = {};
 
-    for (const dimension of dimensions)
-        for (const entity of dimension.getEntities({ type: "minecraft:egg", families: ["floating_text"] })) {
-            const snapshot = cacheFloatingTextSnapshot(entity);
-            const floatingTextType = snapshot?.type ?? getFloatingTextType(entity);
+    for (const dimension of dimensions) {
+        const entities = dimension.getEntities({ type: "minecraft:egg", families: ["floating_text"] });
+        if (!entities.length) continue;
+
+        const dimensionId = getShortDimensionId(dimension);
+
+        for (const entity of entities) {
+            const snapshot = cacheFloatingTextSnapshot(entity, frame, dimensionId);
+            const floatingTextType = snapshot.type;
 
             if (floatingTextType === FLOATING_TEXT_TYPE_SCORE_TEXT) {
                 if (floatingTextTick % 20 !== 0) continue;
 
-                const stored = entity.getDynamicProperty("lilytext:scoreTextData");
+                const stored = snapshot.storedData;
                 const template = stored ?? snapshot?.scoreTextData;
 
                 if (typeof template !== "string") {
@@ -986,10 +1099,10 @@ system.runInterval(() => {
 
             if (floatingTextTick % 20 !== 0) continue;
 
-            const stored = entity.getDynamicProperty("lilytext:scoreboardData");
+            const stored = snapshot.storedData;
             const savedScoreboardData = stored ?? snapshot?.scoreboardData;
 
-            const data = safeJsonParse(savedScoreboardData, null);
+            const data = parseDisplayConfig(snapshot, savedScoreboardData);
 
             if (!Array.isArray(data)) {
                 displayText(entity, snapshot, "§cBroken Floating Scoreboard§r\n§7Missing scoreboard data");
@@ -1000,20 +1113,31 @@ system.runInterval(() => {
                 entity.setDynamicProperty("lilytext:scoreboardData", savedScoreboardData);
             }
 
-            const scoreboardObjective = worldScoreboards.getObjective(data[0]);
+            if (!frame.boards) frame.boards = new Map();
+            if (frame.boards.has(savedScoreboardData)) {
+                displayText(entity, snapshot, frame.boards.get(savedScoreboardData));
+                continue;
+            }
+
+            const scoreboardObjective = getFrameObjective(data[0], frame);
 
             if (!scoreboardObjective) {
                 displayText(entity, snapshot, `§cMissing Objective§r\n§7${data[0] ?? "Unknown Objective"}`);
                 continue;
             }
 
-            const scoreboardScores = getLeaderboardRows(scoreboardObjective, frame, Boolean(data[1]), Boolean(data[7]));
+            const maxPlayers = Number(data[6]) || 8;
+            const scoreboardScores = rankedRows(
+                getScoreRows(scoreboardObjective, frame, Boolean(data[7])),
+                frame,
+                Boolean(data[1]),
+                maxPlayers,
+            );
             const objectiveId = scoreboardObjective.id;
             const enumeratePlayers = data[2];
             const enumerationColor = data[3] ?? "";
             const playerNameColor = data[4] ?? "";
             const scoreColor = data[5] ?? "";
-            const maxPlayers = Number(data[6]) || 8;
             const showPlayerScore = data[9] !== false;
 
             const enumerationBold = data[10] === true;
@@ -1039,8 +1163,10 @@ system.runInterval(() => {
                         return `${numberText}${playerText}${scoreText}`;
                     })
                     .join("\n");
+            frame.boards.set(savedScoreboardData, text);
             displayText(entity, snapshot, text);
         }
+    }
 }, 1);
 
 function formatNumber(value) {
