@@ -1,2 +1,6 @@
-# Auto detect text files and perform LF normalization
-* text=auto
+* text=auto eol=lf
+addon/bp/** -text !eol
+*.png binary
+*.mcpack binary
+*.mcaddon binary
+*.cmd text eol=crlf

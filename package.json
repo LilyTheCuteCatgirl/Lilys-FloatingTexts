@@ -1,0 +1,30 @@
+{
+    "name": "lilys-floating-texts",
+    "version": "4.2.0",
+    "private": true,
+    "type": "module",
+    "description": "Development tools for Lily's Floating Texts for Minecraft Bedrock",
+    "license": "UNLICENSED",
+    "engines": {
+        "node": "^22.18.0 || >=24.2.0"
+    },
+    "scripts": {
+        "watch": "node tools/watch.mjs",
+        "watch:preview": "node tools/watch.mjs --preview",
+        "build": "node tools/build.mjs",
+        "sv": "node tools/set-version.mjs",
+        "validate": "node tools/validate.mjs",
+        "lint": "eslint \"addon/bp/scripts/**/*.js\" \"tools/**/*.mjs\" \"eslint.config.js\" && prettier --check \"addon/bp/scripts/**/*.js\" \"tools/**/*.mjs\" \"eslint.config.js\"",
+        "lint:fix": "eslint \"addon/bp/scripts/**/*.js\" \"tools/**/*.mjs\" \"eslint.config.js\" --fix && npm run format",
+        "format": "prettier --write \"addon/bp/scripts/**/*.js\" \"tools/**/*.mjs\" \"eslint.config.js\"",
+        "format:check": "prettier --check \"addon/bp/scripts/**/*.js\" \"tools/**/*.mjs\" \"eslint.config.js\"",
+        "test": "node --test",
+        "check": "npm run validate && npm run lint && npm test && npm run build"
+    },
+    "devDependencies": {
+        "acorn": "8.19.0",
+        "eslint": "10.17.0",
+        "fflate": "0.8.4",
+        "prettier": "3.10.1"
+    }
+}

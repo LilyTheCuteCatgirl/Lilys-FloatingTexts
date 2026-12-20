@@ -1,0 +1,179 @@
+{
+  "format_version": "1.21.70",
+  "minecraft:entity": {
+    "description": {
+      "identifier": "minecraft:egg",
+      "is_spawnable": false,
+      "is_summonable": true,
+      "is_experimental": false,
+      "properties": {
+        "minecraft:climate_variant": {
+          "type": "enum",
+          "values": [ "temperate", "warm", "cold" ],
+          "default": "temperate",
+          "client_sync": true
+        },
+        "lilytext:is_scoreboard": {
+          "type": "int",
+          "range": [ 0, 32 ],
+          "default": 0,
+          "client_sync": false
+        }
+      }
+    },
+    "component_groups": {
+      "default_components": {
+        "minecraft:collision_box": {
+          "width": 0.25,
+          "height": 0.25
+        },
+        "minecraft:projectile": {
+          "on_hit": {
+            "impact_damage": {
+              "damage": 0,
+              "knockback": false,
+              "destroy_on_hit": false
+            },
+            "spawn_chance": {
+              "first_spawn_chance": 8,
+              "second_spawn_chance": 32,
+              "first_spawn_count": 1,
+              "second_spawn_count": 4,
+              "spawn_definition": "minecraft:chicken",
+              "spawn_baby": true,
+              "on_spawn": [
+                {
+                  "filters": {
+                    "test": "enum_property",
+                    "subject": "other",
+                    "domain": "minecraft:climate_variant",
+                    "value": "warm"
+                  },
+                  "event": "minecraft:hatch_warm"
+                },
+                {
+                  "filters": {
+                    "test": "enum_property",
+                    "subject": "other",
+                    "domain": "minecraft:climate_variant",
+                    "value": "cold"
+                  },
+                  "event": "minecraft:hatch_cold"
+                }
+              ]
+            },
+            "remove_on_hit": {},
+            "particle_on_hit": {
+              "particle_type": "iconcrack",
+              "num_particles": 6,
+              "on_entity_hit": true,
+              "on_other_hit": true,
+              "particle_item_name": {
+                "brown_egg": {
+                  "test": "enum_property",
+                  "domain": "minecraft:climate_variant",
+                  "value": "warm"
+                },
+                "blue_egg": {
+                  "test": "enum_property",
+                  "domain": "minecraft:climate_variant",
+                  "value": "cold"
+                }
+              }
+            }
+          },
+          "power": 1.5,
+          "gravity": 0.03,
+          "angle_offset": 0.0
+        },
+        "minecraft:physics": {},
+        "minecraft:pushable": {
+          "is_pushable": false,
+          "is_pushable_by_piston": false
+        },
+        "minecraft:conditional_bandwidth_optimization": {
+          "default_values": {
+            "max_optimized_distance": 80.0,
+            "max_dropped_ticks": 7,
+            "use_motion_prediction_hints": true
+          }
+        }
+      },
+      "floating_text_components": {
+        "minecraft:persistent": {},
+        "minecraft:scale": { "value": 0 },
+        "minecraft:push_through": { "value": 0 },
+        "minecraft:knockback_resistance": { "value": 1 },
+        "minecraft:damage_sensor": {
+          "triggers": [ { "cause": "all", "deals_damage": "no" } ]
+        },
+        "minecraft:type_family": {
+          "family": [ "floating_text" ]
+        },
+        "minecraft:nameable": {
+          "allow_name_tag_renaming": false,
+          "always_show": true
+        },
+        "minecraft:physics": {
+          "has_collision": false,
+          "has_gravity": false
+        },
+        "minecraft:collision_box": {
+            "height": 0,
+            "width": 0
+        },
+        "minecraft:pushable": {
+          "is_pushable": false,
+          "is_pushable_by_piston": false
+        }
+      }
+    },
+    "components": {},
+    "events": {
+      "minecraft:entity_spawned": {
+        "add": { "component_groups": [ "default_components" ] }
+      },
+      "spawn_temperate": { "trigger": "minecraft:spawn_temperate" },
+      "minecraft:spawn_temperate": {
+        "add": { "component_groups": [ "default_components" ] },
+        "set_property": {
+          "minecraft:climate_variant": "temperate"
+        }
+      },
+      "spawn_cold": { "trigger": "minecraft:spawn_cold" },
+      "minecraft:spawn_cold": {
+        "add": { "component_groups": [ "default_components" ] },
+        "set_property": {
+          "minecraft:climate_variant": "cold"
+        }
+      },
+      "spawn_warm": { "trigger": "minecraft:spawn_warm" },
+      "minecraft:spawn_warm": {
+        "add": { "component_groups": [ "default_components" ] },
+        "set_property": {
+          "minecraft:climate_variant": "warm"
+        }
+      },
+      "lilytext:scoreboard": {
+        "remove": { "component_groups": [ "default_components" ] },
+        "add": { "component_groups": [ "floating_text_components" ] },
+        "set_property": { "lilytext:is_scoreboard": 1 }
+      },
+      "lilytext:text": {
+        "remove": { "component_groups": [ "default_components" ] },
+        "add": { "component_groups": [ "floating_text_components" ] },
+        "set_property": { "lilytext:is_scoreboard": 0 }
+      },
+      "lilytext:score_text": {
+        "remove": { "component_groups": [ "default_components" ] },
+        "add": { "component_groups": [ "floating_text_components" ] },
+        "set_property": { "lilytext:is_scoreboard": 2 }
+      },
+      "lilytext:blinking_score_text": {
+        "remove": { "component_groups": [ "default_components" ] },
+        "add": { "component_groups": [ "floating_text_components" ] },
+        "set_property": { "lilytext:is_scoreboard": 3 }
+      }
+    }
+  }
+}
