@@ -32,12 +32,15 @@ test("Boards share work within a tick and see live edits on their next refresh",
     let reads = 0;
     let direct = 0;
     let writes = 0;
+    let now = 0;
+    const listTicks = [];
     let leadingScore = 40;
     const objective = {
         id: "coins",
         displayName: "Coins",
         getScores() {
             lists++;
+            listTicks.push({ id: "coins", tick: now });
 
             return Array.from({ length: 41 }, (_, id) => ({
                 participant: { id, displayName: id === 40 ? "#hidden" : "Player" + id },
@@ -55,6 +58,15 @@ test("Boards share work within a tick and see live edits on their next refresh",
             return leadingScore;
         },
     };
+    const gems = {
+        id: "gems",
+        displayName: "Gems",
+        getScores() {
+            listTicks.push({ id: "gems", tick: now });
+
+            return [{ score: 1, participant: { id: 1, displayName: "Lily" } }];
+        },
+    };
     const backupWrites = [];
     const world = {
         scoreboard: {
@@ -62,7 +74,7 @@ test("Boards share work within a tick and see live edits on their next refresh",
             getObjective: (id) => {
                 lookups++;
 
-                return id === "coins" ? objective : undefined;
+                return id === "coins" ? objective : id === "gems" ? gems : undefined;
             },
         },
         getDimension(name) {
@@ -146,20 +158,25 @@ test("Boards share work within a tick and see live edits on their next refresh",
     };
     nether.getEntities = () => boards.slice(4);
     const advance = (ticks) => {
-        for (let i = 0; i < ticks; i++) tick();
+        for (let i = 0; i < ticks; i++) {
+            now++;
+            tick();
+        }
     };
     const plain = (item) => item.nameTag.replace(/§./g, "");
-    advance(19);
+    advance(29);
     assert.equal(lists, 0);
     advance(1);
     assert.deepEqual({ lists, lookups, reads, writes }, { lists: 1, lookups: 1, reads: 40, writes: 8 });
     assert.equal(plain(boards[0]), "Coins\n1. Player0 40\n2. Player1 39");
     assert.equal(plain(boards[1]), "Coins\n1. Player39 1\n2. Player38 2");
-    advance(20);
+    advance(59);
+    assert.equal(lists, 1);
+    advance(1);
     assert.deepEqual({ lists, lookups, reads, writes }, { lists: 2, lookups: 2, reads: 80, writes: 8 });
     leadingScore = 39;
     boards[1].nameTag = "external edit";
-    advance(20);
+    advance(60);
     assert.equal(plain(boards[0]), "Coins\n1. Player0 39\n2. Player1 39");
     assert.equal(plain(boards[1]), "Coins\n1. Player39 1\n2. Player38 2");
     assert.equal(writes, 14);
@@ -181,7 +198,20 @@ test("Boards share work within a tick and see live edits on their next refresh",
     assert.equal(direct, 2);
     assert.equal(lists, 3);
     assert.equal(properties.has("lilytext:floatingTextBackup:board4"), true);
-    advance(138);
+    // Both pages use the same rendered score until the next sampling bucket;
+    // the one-tick animation continues even when the underlying score changes.
+    leadingScore = 77;
+    advance(1);
+    assert.equal(blink.nameTag, "B 91 91");
+    assert.equal(direct, 2);
+    advance(6);
+    assert.equal(blink.nameTag, "B 91 91");
+    assert.equal(direct, 2);
+    advance(1);
+    assert.equal(blink.nameTag, "A 77");
+    assert.equal(direct, 3);
+    leadingScore = 91;
+    advance(40);
     const backup = JSON.parse(properties.get("lilytext:floatingTextBackup:board4"));
     assert.equal(backup.dimensionId, "nether");
     // What is saved is the original display configuration. Live scores
@@ -224,6 +254,19 @@ test("Boards share work within a tick and see live edits on their next refresh",
     advance(20);
     assert.equal(plain(boards[2]).split("\n").at(-1), "6. Player5 35");
     assert.equal(plain(boards[6]).split("\n").at(-1), "40. Player39 1");
+
+    // Another objective refreshes in a different phase, while identical
+    // objective boards continue to share a single score retrieval.
+    const extra = makeText("gems", nether, 1, "lilytext:scoreboardData", ["gems", true, true, "", "", "", 2]);
+    nether.getEntities = () => [...boards.slice(4), blink, extra];
+    callbacks.entitySpawn({ entity: extra });
+    advance(60);
+    listTicks.length = 0;
+    advance(60);
+    assert.equal(listTicks.filter(({ id }) => id === "coins").length, 1);
+    assert.equal(listTicks.filter(({ id }) => id === "gems").length, 1);
+    assert.notEqual(listTicks[0].tick, listTicks[1].tick);
+    assert.equal(plain(extra), "Gems\n1. Lily 1");
 
     // A pending unload timeout must leave a reloaded entity's death recovery intact.
     callbacks.entityRemove({ removedEntity: boards[0] });

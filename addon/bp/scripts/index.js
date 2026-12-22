@@ -28,6 +28,12 @@ const OBJECTIVE_FORMATS_PROPERTY = "lilytext:objectiveFormats";
 const floatingTextSnapshots = new Map();
 let floatingTextTick = 0;
 
+// Performance tuning (ticks, at 20 TPS). Ordinary score text retains its
+// one-second cadence; the full scoreboard scans can be less frequent.
+const SCORE_TEXT_REFRESH_TICKS = 20;
+const LEADERBOARD_REFRESH_TICKS = 60;
+const BLINK_SCORE_REFRESH_TICKS = 20;
+
 const FLOATING_TEXT_EDIT_RAY_DISTANCE = 10;
 const FLOATING_TEXT_EDIT_RADIUS = 2;
 
@@ -202,10 +208,18 @@ function renderBlinkingScoreText(entity, snapshot, frame) {
         entity.setDynamicProperty("lilytext:blinkingScoreTextData", savedBlinkingData);
     }
 
-    const showSecondText = Math.floor(floatingTextTick / swapTicks) % 2 === 1;
-    const template = showSecondText ? secondText : firstText;
+    // Animation timing is independent of score sampling. Cache only the
+    // rendered strings, not native scores, entities or objective handles.
+    const bucket = Math.floor(floatingTextTick / BLINK_SCORE_REFRESH_TICKS);
+    const cache = snapshot.configCache;
+    if (cache.blinkRaw !== savedBlinkingData || cache.blinkBucket !== bucket) {
+        cache.blinkPages = [renderScoreTextTemplate(firstText, frame), renderScoreTextTemplate(secondText, frame)];
+        cache.blinkRaw = savedBlinkingData;
+        cache.blinkBucket = bucket;
+    }
 
-    displayText(entity, snapshot, renderScoreTextTemplate(template, frame));
+    const page = Math.floor(floatingTextTick / swapTicks) % 2;
+    displayText(entity, snapshot, cache.blinkPages[page]);
 }
 
 function getFloatingTextBackupKey(backupId) {
@@ -386,12 +400,15 @@ function trackText(entity, refresh = false) {
         entry.entity = entity;
         if (refresh) entry.dirty = true;
     }
+
+    return entry;
 }
 
 // UI and script-event edits can happen between two renders. Keep the death
 // snapshot current immediately, including when a text was just teleported.
 export function rememberSavedText(entity, backup) {
-    trackText(entity, true);
+    const entry = trackText(entity, true);
+    entry.forceBoardRender = true;
     floatingTextSnapshots.set(entity.id, { ...backup });
 }
 
@@ -420,7 +437,9 @@ function subscribeToTextEvents() {
     }
 }
 
-const eventDiscovery = subscribeToTextEvents();
+// Even if discovery subscriptions are unavailable, the periodic scan
+// below finds existing texts without querying all dimensions every tick.
+subscribeToTextEvents();
 
 function releaseText(id, snapshot) {
     pendingEggs.delete(id);
@@ -462,13 +481,13 @@ function discoverTexts() {
     }
     pendingEggs.clear();
 
-    if (floatingTextTick === 1 || !eventDiscovery) {
+    if (floatingTextTick === 1) {
         for (const dimension of dimensions) scanDimension(dimension);
 
         return;
     }
 
-    // Reconcile one dimension at a time away from leaderboard refreshes.
+    // Also use this bounded reconciliation cadence as the discovery fallback.
     const phase = floatingTextTick % 20;
     if (phase === 3) scanDimension(dimensions[0]);
     if (phase === 9) scanDimension(dimensions[1]);
@@ -534,6 +553,25 @@ function readSnapshot(entity, previous, frame, verify) {
     return snapshot;
 }
 
+// Same-objective boards share a phase, so the existing synchronous frame
+// still shares their score reads and ranking. Different objectives spread
+// across ticks instead of all refreshing on the same tick.
+function leaderboardRefreshDue(snapshot) {
+    const raw = snapshot.storedData ?? snapshot.scoreboardData;
+    let schedule = snapshot.boardSchedule;
+    if (!schedule || schedule.raw !== raw) {
+        const data = parseDisplayConfig(snapshot, raw);
+        const objectiveId = String(Array.isArray(data) ? (data[0] ?? "") : "");
+        let hash = 0;
+
+        for (let i = 0; i < objectiveId.length; i++) hash = (Math.imul(hash, 31) + objectiveId.charCodeAt(i)) >>> 0;
+        schedule = { raw, phase: hash % LEADERBOARD_REFRESH_TICKS };
+        snapshot.boardSchedule = schedule;
+    }
+
+    return floatingTextTick % LEADERBOARD_REFRESH_TICKS === schedule.phase;
+}
+
 function snapshotForTick(entry, frame) {
     const { entity, id } = entry;
     const previous = floatingTextSnapshots.get(id);
@@ -554,7 +592,13 @@ function snapshotForTick(entry, frame) {
 
             return null;
         }
-        if (previous.type !== FLOATING_TEXT_TYPE_BLINKING_SCORE_TEXT && floatingTextTick % 20 !== 0) return null;
+
+        const isBoard = previous.type === FLOATING_TEXT_TYPE_SCOREBOARD;
+        const boardDue = isBoard && (entry.forceBoardRender || leaderboardRefreshDue(previous));
+        const scoreTextDue = floatingTextTick % SCORE_TEXT_REFRESH_TICKS === 0;
+        // Look for external template edits at the original one-second cadence,
+        // even when a leaderboard isn't scheduled for a full score refresh.
+        if (previous.type !== FLOATING_TEXT_TYPE_BLINKING_SCORE_TEXT && !scoreTextDue && !boardDue) return null;
 
         const key =
             previous.type === FLOATING_TEXT_TYPE_SCOREBOARD
@@ -564,6 +608,7 @@ function snapshotForTick(entry, frame) {
                   : "lilytext:blinkingScoreTextData";
         const raw = entity.getDynamicProperty(key);
         if (typeof raw === "string" && raw === previous.storedData) {
+            if (isBoard && !boardDue) return null;
             previous.nameTag = entity.nameTag;
 
             return previous;
@@ -571,6 +616,21 @@ function snapshotForTick(entry, frame) {
     }
 
     const snapshot = readSnapshot(entity, previous, frame, verify);
+    if (snapshot.type === FLOATING_TEXT_TYPE_SCOREBOARD) {
+        // Explicit UI/script edits, external config edits and missing config
+        // recovery should not wait for the next scheduled leaderboard refresh.
+        if (
+            previous &&
+            (previous.type !== snapshot.type ||
+                previous.storedData !== snapshot.storedData ||
+                (typeof snapshot.storedData !== "string" && typeof snapshot.scoreboardData === "string"))
+        ) {
+            entry.forceBoardRender = true;
+        }
+    }
+    // A real discovery/refresh event may follow an edit or a reload. Discard
+    // rendered pages immediately, but retain them through routine backup checks.
+    if (entry.dirty && snapshot.configCache) snapshot.configCache.blinkBucket = undefined;
     floatingTextSnapshots.set(id, snapshot);
     entry.dirty = false;
 
@@ -1169,11 +1229,11 @@ function renderScoreTextTemplate(template, frame) {
     });
 }
 
-function renderFloatingText(entity, snapshot, frame) {
+function renderFloatingText(entity, snapshot, frame, forceBoardRender) {
     const floatingTextType = snapshot.type;
 
     if (floatingTextType === FLOATING_TEXT_TYPE_SCORE_TEXT) {
-        if (floatingTextTick % 20 !== 0) return;
+        if (floatingTextTick % SCORE_TEXT_REFRESH_TICKS !== 0) return;
 
         const stored = snapshot.storedData;
         const template = stored ?? snapshot.scoreTextData;
@@ -1200,8 +1260,7 @@ function renderFloatingText(entity, snapshot, frame) {
     }
 
     if (floatingTextType !== FLOATING_TEXT_TYPE_SCOREBOARD) return;
-
-    if (floatingTextTick % 20 !== 0) return;
+    if (!forceBoardRender && !leaderboardRefreshDue(snapshot)) return;
 
     const stored = snapshot.storedData;
     const savedScoreboardData = stored ?? snapshot.scoreboardData;
@@ -1281,7 +1340,8 @@ system.runInterval(() => {
         try {
             const snapshot = snapshotForTick(entry, frame);
             if (!snapshot || snapshot.uiDeleted) continue;
-            renderFloatingText(entry.entity, snapshot, frame);
+            renderFloatingText(entry.entity, snapshot, frame, entry.forceBoardRender);
+            entry.forceBoardRender = false;
             entry.failed = false;
         } catch (error) {
             if (!isFloatingTextEntity(entry.entity)) {

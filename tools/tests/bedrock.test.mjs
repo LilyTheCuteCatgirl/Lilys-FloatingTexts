@@ -13,6 +13,7 @@ test("Original scripts register events, hide # entries and refresh a leaderboard
         },
     });
     let tick;
+    let queries = 0;
     const system = {
         afterEvents: { scriptEventReceive: event("scriptEventReceive") },
         runInterval(fn, interval) {
@@ -33,7 +34,15 @@ test("Original scripts register events, hide # entries and refresh a leaderboard
     const world = {
         scoreboard: { getParticipants: () => [], getObjective: (id) => (id === "coins" ? objective : undefined) },
         getDimension(name) {
-            if (!dimensions.has(name)) dimensions.set(name, { id: "minecraft:" + name, getEntities: () => [] });
+            if (!dimensions.has(name))
+                dimensions.set(name, {
+                    id: "minecraft:" + name,
+                    getEntities: () => {
+                        queries++;
+
+                        return [];
+                    },
+                });
 
             return dimensions.get(name);
         },
@@ -78,13 +87,20 @@ test("Original scripts register events, hide # entries and refresh a leaderboard
         getProperty: () => 1,
         hasTag: () => false,
     };
-    dimension.getEntities = () => [board];
-    for (let i = 0; i < 19; i++) tick();
+    dimension.getEntities = () => {
+        queries++;
+
+        return [board];
+    };
+    for (let i = 0; i < 29; i++) tick();
     assert.equal(board.nameTag, "Loading");
     tick();
     const plain = () => board.nameTag.replace(/§./g, "");
     assert.equal(plain(), "Coins\n1. Alex 25\n2. Lily 17");
     score = 42;
-    for (let i = 0; i < 20; i++) tick();
+    for (let i = 0; i < 60; i++) tick();
     assert.equal(plain(), "Coins\n1. Lily 42\n2. Alex 25");
+    // This fixture does not provide discovery events. Even in fallback mode
+    // scans are bounded to startup plus three per 20-tick cycle.
+    assert.equal(queries, 17);
 });
